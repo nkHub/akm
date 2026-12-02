@@ -44,6 +44,7 @@ AKM `/v1/agent` 的 Web 聊天界面（AetherAI 对话窗口）。构建产物�
 - **工具结构也回填**：`segmentsToAgentMessages()` 把工具段还原成「`assistant(tool_calls)` + 配对 `tool` 消息」，排在正文之前（正文是工具跑完后的结论）。上游要求每个 `tool_calls[i].id` 都有对应 `tool` 消息，缺一个就 400，所以没有 `toolCallId` 的段（旧数据）直接跳过——宁可少发也不发必然被拒的残缺对。为此服务端 `tool_call` 事件下发 `tool_call_id`（需后端为含该字段的版本；旧后端不发时前端走「无 id 不生成 `tool_calls`」的保守分支，不报错但工具记录仍不可见）。状态为 `running` 的工具以「工具执行被用户中断，未返回结果。」占位，是刻意的诚实说明而非真实结果。
 - **「继续」是真接续**：`continueMessage` 把已输出的半截正文作为 assistant 消息放进 `requestHistory`，并通过 `continueHint` 追加指令「从结尾处接着往下写、不要重复、不要重做已完成的工具调用」。此前它从原 user 消息处切断、`resumeSegments` 只做前端展示基线，实际是让模型重新作答再把新内容拼在旧段后面。
 - **带服务端快照续跑的两条路径**：`akm_ask_user` 答完继续、`turn_pause` 中途引导，二者靠 `baseMessages` 传服务端完整工作消息，比上面基于前端段重建更精确。
+- **「已停止 / 继续」只在用户点「停止」时出现**：`stopReply` 置 `userStopRef` 再 abort，catch 分支据此决定要不要打 `stopped`；「立即发送」与 `turn_pause` 中途引导同样会 abort 当前轮，但那是程序自己换轮，走 `settleInterruptedMessage` 就地收尾（清流式状态、补开始/结束时间、把仍在 running 的工具段标为失败），不给续写入口。此前 catch 无条件置 `stopped: true`，这两种换轮后界面都会挂一个假的「继续」。
 
 ## Skill 按需加载
 
