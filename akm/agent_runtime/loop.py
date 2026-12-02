@@ -145,6 +145,9 @@ _TOOL_GATEWAY_NAMES: frozenset[str] = frozenset({
 #: 联网搜索与图片类保留直连——它们是高频且用完即弃的单次调用，折叠只增加延迟。
 _GATEWAY_PINNED_TOOLS: frozenset[str] = frozenset({
     "akm_render",
+    # 渲染字段查阅：与 akm_render 配套，折叠它会让「查字段」变成
+    # akm_list_tools → akm_call_tool → akm_render_schema 三层，得不偿失。
+    "akm_render_schema",
     "akm_search_kb",
     "akm_load_skill",
     "akm_read_image",

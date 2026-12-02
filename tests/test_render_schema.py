@@ -35,11 +35,49 @@ def test_tool_name_and_max_blocks_come_from_schema():
 
 
 def test_tool_description_lists_every_block_type():
-    """工具描述里必须逐个列出块类型与字段，否则模型无从遵循。"""
+    """常驻描述只需逐个列出块类型 + 用途；字段说明走 akm_render_schema 按需取。"""
     description = rs.build_tool_description()
     for block in rs.load_render_schema()["blocks"]:
         assert block["type"] in description
+        # 用途（when）必须常驻，否则模型不知道该选哪种块
+        assert block["when"] in description
     assert "硬性规则" in description
+    # 字段结构不进常驻描述——这是分层披露的核心，回归时若被写回来要立刻发现
+    assert "akm_render_schema" in description
+
+
+def test_tool_description_omits_field_details():
+    """常驻描述里不应出现字段定义串，避免体积回退到分层前的 4.7KB。"""
+    description = rs.build_tool_description()
+    for block in rs.load_render_schema()["blocks"]:
+        for field_text in (block.get("fields") or {}).values():
+            # 字段定义较长（如 items 的完整结构串）才值得断言，短枚举值可能撞车
+            if len(field_text) > 40:
+                assert field_text not in description, f"{block['type']} 的字段定义又回到常驻描述里了"
+
+
+def test_render_schema_tool_lists_all_types_without_arg():
+    """不传 type 时返回全部块类型清单，与 akm_load_mcp / akm_load_skill 的空参语义一致。"""
+    result = rs.build_block_field_reference("")
+    assert result["ok"] is True
+    expected = [block["type"] for block in rs.load_render_schema()["blocks"]]
+    assert result["types"] == expected
+
+
+def test_render_schema_tool_returns_fields_for_known_type():
+    """传 type 时返回该块的字段说明，且与 render_schema.json 同源。"""
+    result = rs.build_block_field_reference("stats")
+    assert result["ok"] is True
+    assert result["type"] == "stats"
+    assert result["fields"] == rs.load_render_schema()["blocks"][0]["fields"]
+
+
+def test_render_schema_tool_rejects_unknown_type():
+    """未知块类型返回 ok=false 与可读原因，并把合法类型一并给出便于自我纠正。"""
+    result = rs.build_block_field_reference("nope")
+    assert result["ok"] is False
+    assert "nope" in result["error"]
+    assert "stats" in result["types"]
 
 
 def test_tool_parameters_shape():

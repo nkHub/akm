@@ -71,12 +71,24 @@ Agent 实现集中在 `akm/agent_runtime/`：`router.py` 提供端点、`loop.py
 默认注入会把注册表里所有可用工具逐轮下发给模型（本机实测 47 个工具、tools 声明约 23KB，且每一轮都要重复计费）。开启 `agent_tool_gateway_enabled`（默认开启）后，**未传 `tools`** 的默认注入与 `tool_options` 两条路径会按以下口径折叠：
 
 - 本次可下发的服务端工具数**超过 `agent_tool_gateway_threshold`（默认 10）**时才生效；工具本来就少时不折叠，避免白白多一轮交互；
-- 常用工具保持直连：文件/工作区工具（`akm_read_file` / `akm_list_dir` / `akm_glob` / `akm_grep` / `akm_file_info` / `akm_write_file` / `akm_edit_file` / `akm_make_dir` / `akm_delete_file` / `akm_move_file` / `akm_copy_file`）、`akm_run_shell` / `akm_run_git`、`akm_render`、`akm_search_kb`、`akm_read_image`、`tavily_search`；
-- 其余长尾工具（flow / task / 调试查询 / 图片 / 原生系统 / 子 Agent 等）折叠成 `akm_list_tools` + `akm_call_tool`。实测本机 47 个工具 → 21 个，tools JSON 23024 → 13153 字节（省约 43%）：`akm_render` 与文件工具本身占大头，要再省只能牺牲常用工具的直连速度；
+- 常用工具保持直连：`akm_render`、`akm_render_schema`、`akm_search_kb`、`akm_load_skill`、`akm_read_image`、`akm_generate_image`、`akm_edit_image`、`tavily_search`、`akm_fetch_url`、`akm_load_mcp`。**文件与工作区工具（read / write / edit / list / glob / grep / shell / git 等）刻意不常驻**：它们占全部 tools 声明的大头，而多数对话并不改文件，需要时由模型走 `akm_list_tools` + `akm_call_tool` 两轮换取 schema；
+- 判断标准是「高频且单次用完即弃」才直连——折叠一次要多付两轮往返，只有摊薄到多次调用上才划算。`akm_render_schema` 之所以直连，是因为它在链路里是 `akm_render` 的前置查询，再套一层网关就变成三次往返；
 - **显式传 `tools` 的白名单路径不折叠**：调用方已经明确列出了自己要的工具；
 - 折叠生效时服务端向 system 消息追加一段引导（提示先 `akm_list_tools` 查、再 `akm_call_tool` 调）。客户端无需改协议：工具调用仍是 `tool_call` / `tool_result` 事件，只是 `data.name` 变成 `akm_call_tool`，真实内层工具名放在 `data.inner_name`（旧前端忽略该字段不会坏）；
 - **越权边界**：`akm_call_tool` 只允许调用本次请求被折叠的工具——常驻工具（直接就能调）、被默认排除且未启用的工具（如搜索开关关闭时的 `tavily_search`）、网关自身都会被拒绝，避免它成为绕过 `tools` 声明与配置开关的后门；
 - 调用计数：一次 `akm_call_tool` 计入一次 `agent_max_tool_calls`，内层执行不额外计数。设 `agent_tool_gateway_enabled=false` 即完全回到改造前的行为。
+
+### 渲染工具的分层披露（`akm_render` + `akm_render_schema`）
+
+`akm_render` 的块字段说明原本全部写进工具 `description`，实测 **4712 字节**，是全部工具 schema（34.5KB / 49 个）的 **13.3%**，排第一，是第二名（`akm_edit_image` 1743B）的 2.7 倍。
+
+**实测结论**：字段说明对已知块是冗余的。用 `deepseek-v4.1-flash` 跑 12 个场景（stats / flow / chart / kanban / comparison / timeline / map / progress / alert / 复杂 flow），只给「块类型名 + 一句用途」时 **12/12 通过 `validate_layout`**，与完整 schema 产出完全一致，且**没有任何一次调用 `akm_render_schema`**。
+
+但有一个真实边界：造一个模型没见过的块类型（如 `heatgrid`），不给字段说明时它**不会报错，而是退回用 `chart` / `progress` 凑**。所以字段说明的真正作用是「让模型认识陌生块」，不是「帮它填对已知块」。
+
+**实现**：常驻描述只留类型名 + 用途（`build_tool_description`），字段结构由 `akm_render_schema` 按需返回（`build_block_field_reference`）。两者同读 `render_schema.json`，不会出现两套真源。该工具与 `akm_render` 一起列入 `_GATEWAY_PINNED_TOOLS` 常驻——折叠它会让「查字段」变成 `akm_list_tools` → `akm_call_tool` → `akm_render_schema` 三层。
+
+**效果**：`akm_render` 4712 → 2457 字节，新增 `akm_render_schema` 536 字节，**净省 1719 字节（36%）**，全部工具 schema 总计 35.4KB → 33.7KB。
 
 ## 配置
 

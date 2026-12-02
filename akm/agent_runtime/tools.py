@@ -4295,6 +4295,24 @@ def build_builtin_tools(app: FastAPI) -> list[ToolDef]:
             )
         )
 
+        # 字段结构查询：把 akm_render 的块字段说明从常驻 schema 挪到这里按需取，
+        # 常驻部分只留类型名 + 用途（实测够用），省下约 2.3KB / 每轮。
+        async def render_schema_tool(type: str = "") -> str:
+            """返回 akm_render 的块字段说明（不传 type 则列出全部块类型）。"""
+            return json.dumps(
+                render_schema_mod.build_block_field_reference(type),
+                ensure_ascii=False,
+            )
+
+        tools.append(
+            ToolDef(
+                "akm_render_schema",
+                render_schema_mod.build_schema_tool_description(),
+                render_schema_mod.build_schema_tool_parameters(),
+                render_schema_tool,
+            )
+        )
+
     # 网页抓取工具：默认关闭（agent_fetch_url_enabled），开启后模型才能读外部链接。
     # 审计与 render 同源：记一条「工具调用」记录（真实模型 + 实际 Key + x-akm-tool）。
     if load_config().get("agent_fetch_url_enabled"):

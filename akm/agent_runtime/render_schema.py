@@ -67,20 +67,28 @@ def max_blocks() -> int:
 
 
 def build_tool_description() -> str:
-    """把 schema 里的块清单渲染成工具描述：模型只看这一段就能照着填。"""
+    """生成 ``akm_render`` 的工具描述：只给块类型名与用途，**不展开字段**。
+
+    为什么分层：完整字段清单占 4.7KB，是全部 49 个工具 schema 的 13%，且实测证明
+    对已知块完全冗余——模型靠类型名 + 用途就能填对（6 种常见块 + 6 种冷门块全部
+    通过 validate_layout）。字段说明真正的作用是「让模型认识一个它没见过的块」，
+    所以挪到 ``akm_render_schema`` 按需取。
+    """
     schema = load_render_schema()
     tool = schema.get("tool") or {}
     lines: list[str] = [str(tool.get("description") or "渲染结构化卡片")]
     blocks = schema.get("blocks") or []
     if blocks:
         lines.append("")
-        lines.append("blocks 里每个元素必须是下面 %d 种之一（字段名严格按此）：" % len(blocks))
+        lines.append(
+            "blocks 里每个元素必须是下面 %d 种之一，每个块只填它自己那几行字段"
+            "（不确定字段名时调用 akm_render_schema 传 type 取该块的完整字段；不传 type 列出全部）："
+            % len(blocks)
+        )
         for block in blocks:
             block_type = str(block.get("type") or "")
             when = str(block.get("when") or "")
-            fields = block.get("fields") or {}
-            field_text = "，".join(f"{key}: {value}" for key, value in fields.items())
-            lines.append(f"- {block_type}（{when}）：{field_text}")
+            lines.append(f"- {block_type}：{when}")
     rules = schema.get("rules") or []
     if rules:
         lines.append("")
@@ -88,6 +96,58 @@ def build_tool_description() -> str:
         for index, rule in enumerate(rules, start=1):
             lines.append(f"{index}. {rule}")
     return "\n".join(lines)
+
+
+def build_block_field_reference(block_type: str = "") -> dict[str, Any]:
+    """返回某个块的字段说明；``block_type`` 为空时返回全部块的清单。
+
+    与 ``build_tool_description`` 同源（都读 ``render_schema.json``），所以分层披露
+    不会出现「索引说 A、详情说 B」的两套真源。
+    """
+    schema = load_render_schema()
+    blocks = schema.get("blocks") or []
+    wanted = (block_type or "").strip()
+    if not wanted:
+        return {
+            "ok": True,
+            "types": [str(block.get("type") or "") for block in blocks],
+            "hint": "传 type 参数取某一种块的完整字段说明",
+        }
+    for block in blocks:
+        if str(block.get("type") or "") == wanted:
+            return {
+                "ok": True,
+                "type": wanted,
+                "when": str(block.get("when") or ""),
+                "fields": block.get("fields") or {},
+            }
+    return {
+        "ok": False,
+        "error": f"没有名为 {wanted} 的块类型",
+        "types": [str(block.get("type") or "") for block in blocks],
+    }
+
+
+def build_schema_tool_description() -> str:
+    """``akm_render_schema`` 的工具描述：一句话说明它是 akm_render 的字段查阅入口。"""
+    types = [str(block.get("type") or "") for block in (load_render_schema().get("blocks") or [])]
+    return (
+        "查询 akm_render 的块字段结构。传 type 返回该块的字段说明；不传 type 返回全部块类型清单。"
+        "只有当你不确定某个块的字段名时才调用——常见块（" + "、".join(types[:6]) + " 等）凭类型名即可直接填写。"
+    )
+
+
+def build_schema_tool_parameters() -> dict[str, Any]:
+    """``akm_render_schema`` 的参数定义：就一个可选的块类型名。"""
+    return {
+        "type": "object",
+        "properties": {
+            "type": {
+                "type": "string",
+                "description": "块类型名（如 stats / chart / flow）；留空则列出全部类型",
+            },
+        },
+    }
 
 
 def build_tool_parameters() -> dict[str, Any]:
