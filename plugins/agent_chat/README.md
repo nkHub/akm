@@ -25,6 +25,26 @@ AKM `/v1/agent` 的 Web 聊天界面（AetherAI 对话窗口）。构建产物�
 | `route_prefix` | string | `/chat` | 聊天界面挂载路径。不能使用 `/`、`/api`、`/v1`、`/admin`、`/health`、`/debug`。修改后需重启服务 |
 | `spa_fallback` | boolean | `true` | 将不存在的无扩展名路径回退到 `index.html`。聊天界面为单页应用，建议保持开启 |
 
+## 提示词分层
+
+系统提示由三层拼成，前层不可被后层删除：
+
+1. **服务端默认纪律**（`akm/agent_runtime/router.py` 的 `_DEFAULT_AGENT_INSTRUCTIONS`，硬编码，约 740 字）：身份句 + `## 诚实与准确（最高优先级）`（只陈述真正做过的事、先做后说、失败如实报告、不确定就问或查）+ `## 工具使用纪律`（读文件用 `akm_read_file`、`akm_edit_file` 唯一匹配、`akm_write_file` 只用于新建/重写、shell/git 以真实输出为准）+ `## 收尾`（说清改了什么/验证了什么/没验证什么、简洁、KaTeX）。不可通过 `config.json` 覆盖（旧 `agent_default_instructions` 键已移除）。
+2. **助手角色层**：`session.instructions`，即「助手」页里那个提示词。它描述「以什么身份、语气、专业方向回答」，**叠加**在默认纪律之后，不替换。
+3. **前端约定层**（`AGENT_INSTRUCTIONS`，随产物构建）：图片必须用 `![图片](url)` 内嵌、历史会话用 `ui_list_sessions` + `ui_load_session` 分页检索。
+
+历史问题与修复：第 3 层原先用 `??` 与第 2 层二选一，选助手就整个顶掉基础约定；同时服务端默认指令一直在被前端传值整体覆盖，「不许谎报已完成」这类纪律在真实对话里没生效过。现在改成默认纪律由服务端无条件注入、角色层在前端追加。
+
+## 中断与上下文
+
+「停止」和「立即发送」都会 abort 当前流式请求，但已输出的内容不会丢：
+
+- **服务端无状态**：`/v1/agent` 不保存会话，`messages` 全部由客户端传入。断连后服务端只下发 `cancelled` 事件（不带内容），已生成的正文靠 `model_delta` 实时推给前端，服务端不留副本。
+- **正文只写 `segments`**：流式增量累积在 `message.segments`，`message.content` 要等 `final` 事件才回填。所以组装历史必须用 `messageText()`（从 segments 汇总 text 段），直接用 `content` 会让被中断的轮次变成空串、整条被过滤掉——这是「立即发送后模型说自己看不到之前对话」的根因，已在 `helpers.ts` 的 `toAgentMessages` 修掉。
+- **工具结构也回填**：`segmentsToAgentMessages()` 把工具段还原成「`assistant(tool_calls)` + 配对 `tool` 消息」，排在正文之前（正文是工具跑完后的结论）。上游要求每个 `tool_calls[i].id` 都有对应 `tool` 消息，缺一个就 400，所以没有 `toolCallId` 的段（旧数据）直接跳过——宁可少发也不发必然被拒的残缺对。为此服务端 `tool_call` 事件下发 `tool_call_id`（需后端为含该字段的版本；旧后端不发时前端走「无 id 不生成 `tool_calls`」的保守分支，不报错但工具记录仍不可见）。状态为 `running` 的工具以「工具执行被用户中断，未返回结果。」占位，是刻意的诚实说明而非真实结果。
+- **「继续」是真接续**：`continueMessage` 把已输出的半截正文作为 assistant 消息放进 `requestHistory`，并通过 `continueHint` 追加指令「从结尾处接着往下写、不要重复、不要重做已完成的工具调用」。此前它从原 user 消息处切断、`resumeSegments` 只做前端展示基线，实际是让模型重新作答再把新内容拼在旧段后面。
+- **带服务端快照续跑的两条路径**：`akm_ask_user` 答完继续、`turn_pause` 中途引导，二者靠 `baseMessages` 传服务端完整工作消息，比上面基于前端段重建更精确。
+
 ## Skill 按需加载
 
 界面本身不需要为 skill 做任何事——它是服务端能力，启用 `agent_chat` 后自动生效。
@@ -47,20 +67,12 @@ AKM `/v1/agent` 的 Web 聊天界面（AetherAI 对话窗口）。构建产物�
 
 ## MCP 代理（`akm_load_mcp`）
 
-**默认关闭**，需在 `config.json` 的 `agent_config` 里设 `agent_mcp_enabled=true`，
-否则该工具根本不注册、模型也看不到。
+**始终注册**，模型可直接调用（`agent_mcp_enabled` 与 `agent_mcp_allowed_servers` 两个开关已移除，服务器清单仍在启动时读配置，改完需重启 AKM）。
 
 - **一个工具三种用法**：不传参数列出全部 MCP 服务器；只传 `server` 列出该服务器的
   工具（名字/描述/参数结构）；传 `server` + `tool` + `arguments` 执行内层工具。
 - **配置来源**：`agent_mcp_config_path`（默认 `~/.pi/agent/mcp.json`，`mcpServers`
   格式，与 PI 等客户端共用）。本机当前有 8 个服务器，7 个 stdio + 1 个 HTTP。
-- **白名单**：`agent_mcp_allowed_servers`（逗号分隔）限定只允许哪些服务器；
-  留空等于**不限制**（不是「全关」）——只开 `agent_mcp_enabled` 时 8 个服务器全部可用，
-  包括能直连生产机的 `ssh-mcp`。要收窄范围时填成如 `akm-md-kb,codegraph,officecli`，
-  改完需重启 AKM 才生效（服务器清单在启动时读配置）。
-- **为什么默认关闭**：MCP 服务器能执行任意操作（本机的 `ssh-mcp` 可直接连生产机），
-  接上后会绕过 `agent_write_tools_enabled`、`agent_run_shell_enabled` 与 seatbelt
-  沙箱等全部既有开关——这是与文件工具完全不同的权限面。
 - **会话复用**：stdio 服务器首次调用拉起子进程并完成握手，之后复用；进程死亡或
   握手失败自动重建。会话按「event loop + 服务器名」缓存，跨 loop 不复用（stdio
   会话绑在创建它的 loop 上）。`tools/list` 结果按 5 分钟缓存；按名字调而缓存里没有
@@ -74,7 +86,7 @@ AKM `/v1/agent` 的 Web 聊天界面（AetherAI 对话窗口）。构建产物�
 代价是连续读写文件的任务每次多两轮，可用 `agent_tool_gateway_enabled=false` 回退。
 
 其中 `akm_read_file` **不受工作区限制**（只读不改盘）：可以读工作区外的绝对路径与
-`~` 开头的路径，敏感文件（`.env` / 私钥 / 凭据 / 证书 / `.git` 内部）仍被拒；
+`~` 开头的路径；敏感文件拦截已移除（`.env` / 私钥 / 凭据 / 证书 / `.git` 内部均可读写）。
 写、删、移、复制、建目录、列表与搜索一律保持原限制。前端不需要区分这两种情况，
 时间线的 `[路径#TAG]` 头解析对相对路径与绝对路径同样生效。
 ## 过程时间线

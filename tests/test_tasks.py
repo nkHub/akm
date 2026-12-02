@@ -216,16 +216,15 @@ async def test_run_task_missing_scheduler():
 
 
 @pytest.mark.asyncio
-async def test_tasks_require_token_when_configured(monkeypatch):
-    """配置 agent_api_token 后未携带令牌的请求应返回 401。"""
-    from akm.agent_runtime import router as agent_router
-
-    monkeypatch.setattr(
-        agent_router, "load_config", lambda: {"agent_api_token": "secret-token"}
-    )
+async def test_tasks_endpoints_do_not_require_token():
+    """/v1/tasks 不做 token 鉴权（鉴权函数与 agent_api_token 配置均已移除）。"""
     async with _make_client() as client:
-        resp = await client.get("/v1/tasks")
-    assert resp.status_code == 401
+        listed = await client.get("/v1/tasks")
+        created = await client.post(
+            "/v1/tasks", json={"name": "no-token", "task_type": "agent_call"}
+        )
+    assert listed.status_code == 200
+    assert created.status_code == 201
 
 
 @pytest.mark.asyncio

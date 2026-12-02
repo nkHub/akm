@@ -2,10 +2,6 @@
 
 通过 ``/v1/tasks`` 提供对 ``scheduled_tasks`` 表的增删改查与手动触发，
 供 chat 等外部客户端动态管理后台任务。
-
-鉴权复用 ``/v1/agent`` 的 ``_check_agent_auth``：``agent_api_token``
-未配置时本地直连免鉴权；配置后需携带 ``Authorization: Bearer`` 或
-``X-Agent-Token`` 头。
 """
 
 import asyncio
@@ -29,19 +25,9 @@ logger = logging.getLogger("akm.tasks.router")
 router = APIRouter(prefix="/v1/tasks", tags=["tasks"])
 
 
-async def _check_auth(request: Request) -> JSONResponse | None:
-    """任务接口的可选鉴权（与 /v1/agent 一致）。"""
-    from akm.agent_runtime.router import _check_agent_auth
-
-    return await _check_agent_auth(request)
-
-
 @router.get("")
 async def list_task_route(request: Request, task_type: str = "", enabled: str = ""):
     """列出全部任务，可选按 task_type / enabled 过滤。"""
-    auth_error = await _check_auth(request)
-    if auth_error is not None:
-        return auth_error
     try:
         # 任务表的增删改查都是同步 SQLite IO，统一丢到线程池，
         # 避免管理台操作期间阻塞事件循环（与 akm/audit.py 的 *_async 一致）。
@@ -58,9 +44,6 @@ async def list_task_route(request: Request, task_type: str = "", enabled: str = 
 @router.post("")
 async def create_task_route(request: Request):
     """创建一条定时任务。"""
-    auth_error = await _check_auth(request)
-    if auth_error is not None:
-        return auth_error
     try:
         body = await request.json()
     except Exception:
@@ -100,9 +83,6 @@ async def create_task_route(request: Request):
 @router.get("/{task_id}")
 async def get_task_route(request: Request, task_id: str):
     """查询单条任务详情。"""
-    auth_error = await _check_auth(request)
-    if auth_error is not None:
-        return auth_error
     task = await asyncio.to_thread(get_task, task_id)
     if task is None:
         return JSONResponse(status_code=404, content={"detail": "任务不存在"})
@@ -112,9 +92,6 @@ async def get_task_route(request: Request, task_id: str):
 @router.put("/{task_id}")
 async def update_task_route(request: Request, task_id: str):
     """更新任务字段（name / task_type / payload / interval_sec / cron / enabled）。"""
-    auth_error = await _check_auth(request)
-    if auth_error is not None:
-        return auth_error
     try:
         body = await request.json()
     except Exception:
@@ -135,9 +112,6 @@ async def update_task_route(request: Request, task_id: str):
 @router.delete("/{task_id}")
 async def delete_task_route(request: Request, task_id: str):
     """删除一条定时任务。"""
-    auth_error = await _check_auth(request)
-    if auth_error is not None:
-        return auth_error
     deleted = await asyncio.to_thread(delete_task, task_id)
     if not deleted:
         return JSONResponse(status_code=404, content={"detail": "任务不存在"})
@@ -147,9 +121,6 @@ async def delete_task_route(request: Request, task_id: str):
 @router.post("/{task_id}/run")
 async def run_task_route(request: Request, task_id: str):
     """立即执行一次任务，不走调度器（不改变 last_run_at / next_run_at）。"""
-    auth_error = await _check_auth(request)
-    if auth_error is not None:
-        return auth_error
     task = await asyncio.to_thread(get_task, task_id)
     if task is None:
         return JSONResponse(status_code=404, content={"detail": "任务不存在"})

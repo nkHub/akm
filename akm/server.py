@@ -3500,7 +3500,8 @@ async def _handle_ai_request(request: Request, api_path: str):
                     status_code=415,
                     content={"detail": "不支持的 Content-Type，需要 multipart/form-data"},
                 )
-            form = await request.form()
+            # 文本表单字段默认上限 1MB（提示词/参数一长就超），与 Agent 上传上限对齐
+            form = await request.form(max_part_size=20 * 1024 * 1024)
             fields: dict[str, str] = {}
             files: dict[str, tuple[str, bytes, str]] = {}
             body = {"__akm_multipart__": True, "__akm_form_fields__": fields, "__akm_form_files__": files}

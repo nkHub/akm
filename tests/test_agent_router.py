@@ -270,13 +270,18 @@ async def test_multipart_files_reject_total_size_over_limit(monkeypatch):
     """附件在读取和 Base64 编码前必须拒绝超过总量上限的输入。"""
     from akm.agent_runtime import router as router_module
 
-    monkeypatch.setattr(router_module, "_AGENT_UPLOAD_MAX_BYTES", 3)
+    # 上限要大于 messages 字段本身：multipart 解析器的单 part 上限与本上限同源，
+    # 压得太低会先在解析阶段被拒，测不到应用层的总量校验。
+    monkeypatch.setattr(router_module, "_AGENT_UPLOAD_MAX_BYTES", 200)
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/v1/agent",
             data={"messages": json.dumps([{"role": "user", "content": "hi"}])},
-            files=[("files", ("large.txt", b"1234", "text/plain"))],
+            files=[
+                ("files", ("a.txt", b"x" * 150, "text/plain")),
+                ("files", ("b.txt", b"y" * 150, "text/plain")),
+            ],
         )
 
     assert resp.status_code == 400
@@ -344,15 +349,12 @@ async def test_plain_json_path_still_works():
     assert loop.calls[0]["options"]["tools"][0]["function"]["name"] == "f"
 
 
+
 @pytest.mark.asyncio
-async def test_default_instructions_used_when_not_provided(monkeypatch):
-    """客户端未传 instructions 时应回填 config.json 的 agent_default_instructions。"""
+async def test_default_instructions_used_when_not_provided():
+    """客户端未传 instructions 时注入硬编码默认指令（不再读 config.json）。"""
     from akm.agent_runtime import router as router_module
 
-    default_instructions = "数学公式请使用 KaTeX 语法返回"
-    monkeypatch.setattr(
-        router_module, "load_config", lambda: {"agent_default_instructions": default_instructions}
-    )
     loop = app.state.agent_loop
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -361,17 +363,14 @@ async def test_default_instructions_used_when_not_provided(monkeypatch):
             json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
         )
     assert resp.status_code == 200
-    assert loop.calls[0]["options"]["instructions"] == default_instructions
+    assert loop.calls[0]["options"]["instructions"] == router_module._DEFAULT_AGENT_INSTRUCTIONS
 
 
 @pytest.mark.asyncio
-async def test_custom_instructions_preserved(monkeypatch):
-    """客户端传入 instructions 时优先使用客户端的，不回填默认值。"""
+async def test_custom_instructions_appended_after_default():
+    """客户端传入 instructions 时作为角色层叠加在默认纪律之后，不再替换。"""
     from akm.agent_runtime import router as router_module
 
-    monkeypatch.setattr(
-        router_module, "load_config", lambda: {"agent_default_instructions": "默认指令"}
-    )
     loop = app.state.agent_loop
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -384,135 +383,34 @@ async def test_custom_instructions_preserved(monkeypatch):
             },
         )
     assert resp.status_code == 200
-    assert loop.calls[0]["options"]["instructions"] == "自定义指令"
+    instructions = loop.calls[0]["options"]["instructions"]
+    assert instructions.startswith(router_module._DEFAULT_AGENT_INSTRUCTIONS)
+    assert instructions.endswith("自定义指令")
+    assert "\n\n自定义指令" in instructions
 
 
-# ── Agent 可选鉴权 ──
-
-
-class _FakeRequest:
-    """模拟带请求头的 Request 对象（仅暴露 _check_agent_auth 需要的字段）。
-
-    headers 使用普通 dict；测试中键统一用小写，与 starlette Headers
-    大小写不敏感行为对齐。
-    """
-
-    def __init__(self, headers=None):
-        self.headers = headers or {}
+# ── 端点不做 token 鉴权（鉴权函数与 agent_api_token 配置均已移除）──
 
 
 @pytest.mark.asyncio
-async def test_auth_skipped_when_token_unconfigured(monkeypatch):
-    """未配置 agent_api_token 时鉴权应直接放行。"""
-    from akm.agent_runtime.router import _check_agent_auth
-
-    monkeypatch.setattr("akm.agent_runtime.router.load_config", lambda: {})
-    request = _FakeRequest(headers={})
-    assert await _check_agent_auth(request) is None
-
-
-@pytest.mark.asyncio
-async def test_auth_allows_dangerous_tools_without_token(monkeypatch):
-    """写/shell/git 已开启但未配置 agent_api_token 时仍放行（token 可选）。"""
-    from akm.agent_runtime.router import _check_agent_auth
-
-    monkeypatch.setattr(
-        "akm.agent_runtime.router.load_config",
-        lambda: {
-            "agent_write_tools_enabled": True,
-            "agent_run_shell_enabled": True,
-            "agent_git_enabled": True,
-            "agent_api_token": "",
-        },
-    )
-
-    assert await _check_agent_auth(_FakeRequest(headers={})) is None
-
-
-@pytest.mark.asyncio
-async def test_auth_rejects_missing_token(monkeypatch):
-    """配置了 token 但请求未携带时应返回 401。"""
-    from akm.agent_runtime.router import _check_agent_auth
-
-    monkeypatch.setattr(
-        "akm.agent_runtime.router.load_config", lambda: {"agent_api_token": "secret123"}
-    )
-    request = _FakeRequest(headers={})
-    resp = await _check_agent_auth(request)
-    assert resp is not None
-    assert resp.status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_auth_rejects_wrong_token(monkeypatch):
-    """配置了 token 但请求携带错误 token 时应返回 401。"""
-    from akm.agent_runtime.router import _check_agent_auth
-
-    monkeypatch.setattr(
-        "akm.agent_runtime.router.load_config", lambda: {"agent_api_token": "secret123"}
-    )
-    request = _FakeRequest(headers={"authorization": "Bearer wrong"})
-    resp = await _check_agent_auth(request)
-    assert resp is not None
-    assert resp.status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_auth_accepts_bearer_token(monkeypatch):
-    """配置了 token 且请求携带正确 Bearer token 时应放行。"""
-    from akm.agent_runtime.router import _check_agent_auth
-
-    monkeypatch.setattr(
-        "akm.agent_runtime.router.load_config", lambda: {"agent_api_token": "secret123"}
-    )
-    request = _FakeRequest(headers={"authorization": "Bearer secret123"})
-    assert await _check_agent_auth(request) is None
-
-
-@pytest.mark.asyncio
-async def test_auth_accepts_x_agent_token_header(monkeypatch):
-    """配置了 token 且请求通过 X-Agent-Token 头携带时应放行。"""
-    from akm.agent_runtime.router import _check_agent_auth
-
-    monkeypatch.setattr(
-        "akm.agent_runtime.router.load_config", lambda: {"agent_api_token": "secret123"}
-    )
-    request = _FakeRequest(headers={"x-agent-token": "secret123"})
-    assert await _check_agent_auth(request) is None
-
-
-@pytest.mark.asyncio
-async def test_auth_rejects_endpoint_request_without_token(monkeypatch):
-    """端点级集成：配置 token 后无 token 请求应返回 401。"""
-    monkeypatch.setattr(
-        "akm.agent_runtime.router.load_config", lambda: {"agent_api_token": "secret123"}
-    )
+async def test_agent_endpoints_do_not_require_token():
+    """/v1/agent、/v1/agent/config、/v1/agent/compact 都不因缺少 token 被拒。"""
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
+        agent_resp = await client.post(
             "/v1/agent",
             json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
         )
-    assert resp.status_code == 401
-    assert "未授权" in resp.json()["detail"]
-
-
-@pytest.mark.asyncio
-async def test_auth_accepts_endpoint_request_with_token(monkeypatch):
-    """端点级集成：配置 token 后携带正确 Bearer token 应正常执行。"""
-    monkeypatch.setattr(
-        "akm.agent_runtime.router.load_config", lambda: {"agent_api_token": "secret123"}
-    )
-    loop = app.state.agent_loop
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
-            "/v1/agent",
+        config_resp = await client.get("/v1/agent/config")
+        compact_resp = await client.post(
+            "/v1/agent/compact",
             json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
-            headers={"Authorization": "Bearer secret123"},
         )
-    assert resp.status_code == 200
-    assert len(loop.calls[0]["messages"]) == 1
+
+    assert agent_resp.status_code == 200
+    assert config_resp.status_code == 200
+    # autouse 的假 Loop 没有 compact_messages，返回 501；关键是没被 401 拦下
+    assert compact_resp.status_code == 501
 
 
 def test_render_default_instructions_replaces_placeholders():
@@ -566,12 +464,8 @@ def test_render_default_instructions_os_getcwd_failure_falls_back_home(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_default_instructions_placeholder_replaced_in_request(monkeypatch):
-    """未传 instructions 时回填默认指令，且占位符在注入前被替换。"""
-    monkeypatch.setattr(
-        "akm.agent_runtime.router.load_config",
-        lambda: {"agent_default_instructions": "源码 {AKM_SOURCE_DIR}，工作区 {CURRENT_WORKING_DIRECTORY}"},
-    )
+async def test_client_instructions_placeholder_replaced_in_request():
+    """客户端 instructions 里的占位符在注入前被替换。"""
     loop = app.state.agent_loop
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -580,6 +474,7 @@ async def test_default_instructions_placeholder_replaced_in_request(monkeypatch)
             json={
                 "model": "gpt-4o",
                 "messages": [{"role": "user", "content": "hi"}],
+                "instructions": "源码 {AKM_SOURCE_DIR}，工作区 {CURRENT_WORKING_DIRECTORY}",
                 "workspace_root": "/tmp/ws",
             },
         )
@@ -698,22 +593,6 @@ async def test_compact_endpoint_rejects_invalid_json():
         )
     assert resp.status_code == 400
     assert "JSON" in resp.json()["detail"] or "JSON" in json.dumps(resp.json())
-
-
-@pytest.mark.asyncio
-async def test_compact_endpoint_respects_auth(monkeypatch):
-    """配置 token 后无 token 请求应返回 401。"""
-    monkeypatch.setattr(
-        "akm.agent_runtime.router.load_config", lambda: {"agent_api_token": "secret123"}
-    )
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
-            "/v1/agent/compact",
-            json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
-        )
-    assert resp.status_code == 401
-    assert "未授权" in resp.json()["detail"]
 
 
 @pytest.mark.asyncio

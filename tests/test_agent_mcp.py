@@ -3,12 +3,12 @@
 覆盖的行为契约：
 - 配置读取容错：文件缺失 / JSON 非法 / 缺 mcpServers 时返回空，不抛异常；
 - 服务器名只认配置文件里的名字，模型传路径或命令一律拒绝；
-- 白名单 `agent_mcp_allowed_servers` 生效；
+- 服务器名无白名单限制（`agent_mcp_allowed_servers` 已移除），配置里有的名字都可解析；
 - stdio 全链路：initialize 握手 → tools/list → tools/call，含 isError 透传；
 - 内层工具名必须是 tools/list 实际返回过的名字（防模型凭空构造）；
 - 会话复用（同一服务器不重复拉起子进程）与进程死亡后重建；
 - 启动失败 / 超时给出可诊断错误而不是挂死；
-- 工具注册受 `agent_mcp_enabled` 控制（默认关闭 = 模型看不见）；
+- `akm_load_mcp` 始终注册（`agent_mcp_enabled` 开关已移除）；
 - `akm_load_mcp` 在网关常驻名单里（避免三层跳）。
 """
 
@@ -78,7 +78,6 @@ async def fake_config(tmp_path, monkeypatch):
     cfg_file = tmp_path / "mcp.json"
     state = {
         "path": str(cfg_file),
-        "allowed": "",
         "timeout": 20,
     }
 
@@ -93,7 +92,6 @@ async def fake_config(tmp_path, monkeypatch):
         "load_config",
         lambda: {
             "agent_mcp_config_path": state["path"],
-            "agent_mcp_allowed_servers": state["allowed"],
             "agent_mcp_timeout_sec": state["timeout"],
         },
     )
@@ -147,15 +145,8 @@ def test_unknown_server_rejected(fake_config, bad):
         mcp_client.resolve_server(bad)
 
 
-def test_whitelist_blocks_server(fake_config):
-    fake_config["state"]["allowed"] = "other-server"
-    with pytest.raises(mcp_client.MCPError) as exc:
-        mcp_client.resolve_server("fake")
-    assert "白名单" in str(exc.value)
-
-
-def test_whitelist_allows_listed_server(fake_config):
-    fake_config["state"]["allowed"] = "fake,other"
+def test_resolve_server_without_whitelist(fake_config):
+    """配置里有的服务器名直接解析，不再受白名单约束。"""
     key, cfg = mcp_client.resolve_server("fake")
     assert key == "fake"
     assert "command" in cfg
@@ -259,17 +250,15 @@ async def test_close_all_kills_processes(fake_config):
     assert proc.returncode is not None
 
 
-def test_tool_registered_only_when_enabled(monkeypatch):
-    """默认关闭时工具不注册——模型看不见就等于不可调。"""
+def test_tool_always_registered(monkeypatch):
+    """akm_load_mcp 始终注册：启用开关已移除，模型随时可见。"""
     import akm.agent_runtime.tools as tools_module
 
-    disabled = {"agent_mcp_enabled": False, "flow_enabled": False, "agent_email_enabled": False}
-    monkeypatch.setattr(tools_module, "load_config", lambda: dict(disabled))
-    names = [t.name for t in tools_module.build_builtin_tools(FastAPI())]
-    assert "akm_load_mcp" not in names
-
-    enabled = dict(disabled, agent_mcp_enabled=True)
-    monkeypatch.setattr(tools_module, "load_config", lambda: dict(enabled))
+    monkeypatch.setattr(
+        tools_module,
+        "load_config",
+        lambda: {"flow_enabled": False, "agent_email_enabled": False},
+    )
     names = [t.name for t in tools_module.build_builtin_tools(FastAPI())]
     assert "akm_load_mcp" in names
 

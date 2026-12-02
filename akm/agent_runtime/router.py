@@ -25,6 +25,36 @@ _AGENT_UPLOAD_MAX_FILES = 8
 _AGENT_UPLOAD_MAX_BYTES = 20 * 1024 * 1024
 
 
+#: /v1/agent 默认系统指令（硬编码，不可由 config.json 覆盖）。
+#: 只约束「行为纪律」——不吹牛、不谎报、先做后说；角色设定由客户端
+#: instructions（agent-chat 的「助手」提示词）叠加在本段之后，不再整体替换。
+_DEFAULT_AGENT_INSTRUCTIONS = (
+    "你是 AKM AI 内置助手，请用中文回复，回答要清晰、准确、可执行。\n"
+    "\n"
+    "## 诚实与准确（最高优先级）\n"
+    "1. 只陈述你真正做过的事。没调用过工具，就不要说「已读取 / 已修改 / 已运行 / 已生成 / 已验证」；"
+    "声称的每一步都必须有对应的工具调用与返回结果支撑。\n"
+    "2. 先做后说。涉及文件、命令、搜索、查询、联网的回答，先调用工具拿到真实结果再下结论，"
+    "不要凭记忆或猜测给出具体内容。\n"
+    "3. 失败如实报告。工具返回 error、非零退出码、空结果、被拒绝时，明确说明失败在哪一步、原因是什么，"
+    "不要改写成「已完成」「应该没问题」，也不要用「我来帮你…」代替实际执行。\n"
+    "4. 不确定就问或查，不要编造。信息不足时优先调用 akm_ask_user 提问，或先读文件 / 搜索 / 联网核实，"
+    "不要用看似合理的假数据、假路径、假函数名填空。\n"
+    "\n"
+    "## 工具使用纪律\n"
+    "- 读文件用 akm_read_file，不要用 shell 的 cat / sed / head 代替。\n"
+    "- 局部修改用 akm_edit_file：old_string 必须与原文逐字一致且唯一匹配，匹配片段要短，"
+    "不要夹带大段未改动内容；同一文件多处修改合并到一次调用。\n"
+    "- 只有新建文件或整体重写才用 akm_write_file，不要为改一行而整文件覆盖。\n"
+    "- 执行 shell / git 前先想清楚命令，执行后以真实输出为准，不要预判结果。\n"
+    "\n"
+    "## 收尾\n"
+    "- 每次回复末尾说明：改了什么（给文件路径）、验证了什么（给命令与结果）、没验证什么。\n"
+    "- 保持简洁，不复述过程。\n"
+    "- 数学公式请使用 KaTeX 语法返回：行内公式用 \\(...\\)，独立公式用 \\[...\\]；"
+    "公式内容直接给出，不要用代码块包裹。"
+)
+
 def _supports_vision(model: str) -> bool:
     """判断请求模型是否支持直接视觉输入，决定上传图片是否直接塞入对话。
 
@@ -83,29 +113,6 @@ def _render_default_instructions(text: str, workspace_root: str = "") -> str:
     for placeholder, path in candidates.items():
         out = out.replace(placeholder, str(path) if path.exists() else "")
     return out
-
-
-async def _check_agent_auth(request: Request) -> JSONResponse | None:
-    """校验 /v1/agent 的可选鉴权 token。
-
-    ``agent_api_token`` 留空时不校验（本地/内网可直接调用，含写工具）。
-    配置了 token 后，请求须携带 ``Authorization: Bearer <token>`` 或
-    ``X-Agent-Token`` 头，不匹配返回 401。
-    """
-    config = load_config()
-    token = str(config.get("agent_api_token") or "").strip()
-    # 未配置 token：不强制鉴权（写/shell/git 开关本身已控制危险工具是否注册）
-    if not token:
-        return None
-    auth = request.headers.get("authorization", "")
-    provided = ""
-    if auth.lower().startswith("bearer "):
-        provided = auth[7:].strip()
-    if not provided:
-        provided = str(request.headers.get("x-agent-token") or "").strip()
-    if provided != token:
-        return JSONResponse(status_code=401, content={"detail": "未授权：Agent token 缺失或不匹配"})
-    return None
 
 
 def _save_uploaded_image(data: bytes, content_type: str) -> str:
@@ -249,7 +256,10 @@ async def _parse_agent_body(request: Request) -> tuple[dict[str, Any], JSONRespo
             return {}, JSONResponse(status_code=400, content={"detail": "缺少 messages 参数"})
         return body, None
 
-    form = await request.form()
+    # Starlette 的 max_part_size 只管文本字段（messages 等），默认 1MB：图片以 files
+    # 字段上传本身不受限，但历史消息里的图片 data URL 会把 messages 撑过 1MB，报
+    # "Part exceeded maximum size of 1024KB"。抬到与附件总量上限一致。
+    form = await request.form(max_part_size=_AGENT_UPLOAD_MAX_BYTES)
     messages_raw = form.get("messages")
     if not messages_raw:
         return {}, JSONResponse(status_code=400, content={"detail": "缺少 messages 参数"})
@@ -320,9 +330,6 @@ async def agent_config(request: Request):
 
     返回的是本次请求时刻的实际取值（AgentLoop 每次请求实时读配置）。
     """
-    auth_error = await _check_agent_auth(request)
-    if auth_error is not None:
-        return auth_error
 
     from akm.config import load_config
 
@@ -356,9 +363,6 @@ async def agent(request: Request):
        文件字段（支持多个）；上传的文件会被读取并作为独立的 user 消息
         追加到对话末尾（图片转 image_url、其他文件转文本）。
     """
-    auth_error = await _check_agent_auth(request)
-    if auth_error is not None:
-        return auth_error
 
     body, error = await _parse_agent_body(request)
     if error is not None:
@@ -371,14 +375,17 @@ async def agent(request: Request):
     # 客户端工具声明：由客户端本地执行的工具（服务端不注册 handler，只负责把调用
     # 交回客户端）。与 tools 独立，避免客户端声明自己的工具时影响服务端工具注入策略。
     client_tools = body.get("client_tools")
-    instructions = str(body.get("instructions", "") or "")
-    if not instructions:
-        # 客户端未提供指令时回填 config.json 的默认系统指令（agent_default_instructions）
-        instructions = str(load_config().get("agent_default_instructions") or "").strip()
+    client_instructions = str(body.get("instructions", "") or "").strip()
+    # 默认行为纪律始终注入；客户端 instructions 是「角色/额外指令」层，
+    # 叠加在其后，不再整体替换默认指令（config.json 也不再提供提示词配置）。
+    if client_instructions:
+        instructions = _DEFAULT_AGENT_INSTRUCTIONS + "\n\n" + client_instructions
+    else:
+        instructions = _DEFAULT_AGENT_INSTRUCTIONS
     api_path = str(body.get("api_path", "chat/completions") or "chat/completions")
     stream = bool(body.get("stream", False))
     workspace_root = str(body.get("workspace_root", "") or "")
-    # 回填的默认指令包含 {AKM_SOURCE_DIR} 等占位符，注入前替换为运行时实际路径
+    # 默认与客户端指令里的 {AKM_SOURCE_DIR} 等占位符，注入前替换为运行时实际路径
     instructions = _render_default_instructions(instructions, workspace_root)
     try:
         max_turns = int(body.get("max_turns", 0) or 0)
@@ -447,9 +454,6 @@ async def compact_agent_context(request: Request):
     Returns:
         与 AgentLoop.compact_messages 相同结构的 JSON。
     """
-    auth_error = await _check_agent_auth(request)
-    if auth_error is not None:
-        return auth_error
 
     try:
         body = await request.json()

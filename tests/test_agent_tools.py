@@ -427,10 +427,8 @@ def test_builtin_get_config_redacts_secret_fields(monkeypatch):
         "akm.agent_runtime.tools.load_config",
         lambda: {
             "server_port": 8800,
-            "agent_api_token": "sk-token-secret",
             "tavily_api_key": "tv-secret",
             "agent_email_smtp_password": "smtp-secret",
-            "agent_write_tools_enabled": True,
         },
     )
     app = SimpleNamespace(state=SimpleNamespace())
@@ -438,10 +436,8 @@ def test_builtin_get_config_redacts_secret_fields(monkeypatch):
     result = _handlers(app)["akm_get_config"]()
 
     assert result["server_port"] == 8800
-    assert result["agent_api_token"] == "已配置"
     assert result["tavily_api_key"] == "已配置"
     assert result["agent_email_smtp_password"] == "已配置"
-    assert "sk-token-secret" not in str(result)
     assert "tv-secret" not in str(result)
     assert "smtp-secret" not in str(result)
 
@@ -576,15 +572,13 @@ def test_builtin_task_tools_validate(monkeypatch, tmp_path):
 
 
 
-def _workspace_handlers(monkeypatch, tmp_path, *, write_tools=True):
+def _workspace_handlers(monkeypatch, tmp_path):
     """构造工作区文件工具 handlers，并注入 tmp_path 作为请求级工作区。"""
 
 
     ws = tmp_path / "ws"
     ws.mkdir(exist_ok=True)
     cfg = {"agent_workspace_root": str(ws)}
-    if write_tools:
-        cfg["agent_write_tools_enabled"] = True
     monkeypatch.setattr("akm.agent_runtime.tools.load_config", lambda: cfg)
     token = set_request_workspace_root(str(ws))
     handlers = {tool.name: tool.handler for tool in build_workspace_tools()}

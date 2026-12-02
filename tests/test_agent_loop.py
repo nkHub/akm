@@ -163,7 +163,8 @@ async def test_run_stream_reassembles_tool_call_before_next_turn(monkeypatch):
     ]
     # 事件统一带 ts（毫秒时间戳），比对工具载荷前先摘除时间戳字段。
     assert events[1]["data"].pop("ts") > 0
-    assert events[1]["data"] == {"name": "get_weather", "arguments": {"city": "beijing"}}
+    # tool_call 事件带 tool_call_id：客户端要靠它把工具结果回填成合法的 tool 消息。
+    assert events[1]["data"] == {"name": "get_weather", "arguments": {"city": "beijing"}, "tool_call_id": "call_1"}
     assert events[2]["data"]["result"] == '{"city": "beijing", "temp": 25}'
     # 工具轮完整收尾后、进入下一轮 LLM 前，应下发停顿点并携带含工具结果的消息快照
     assert events[3]["event"] == "turn_pause"
@@ -653,8 +654,8 @@ async def test_run_default_injects_tools_except_excluded(monkeypatch):
 async def test_run_default_injects_write_and_shell_tools(monkeypatch):
     """未传 tools 时，已注册的写文件/shell/git 工具默认下发（不属排除列表）。
 
-    写工具可用性由 config 开关控制注册（agent_write_tools_enabled 等），
-    注册后默认即下发，避免「开关已开但模型仍看不到写工具」。
+    写工具/shell/git 现已始终注册（启用开关已移除），注册后默认即下发，
+    避免「工具已注册但模型仍看不到」。
     """
     registry = ToolRegistry()
     for name in (

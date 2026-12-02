@@ -81,10 +81,6 @@ DEFAULTS = {
     "agent_layout_max_blocks": 12,       # 单次布局允许的最大块数（超出由校验夹紧）
     "agent_upload_dir": "~/.akm/cache", # Agent 上传文件（图片）的保存目录，路径支持 ~ 展开
     "agent_workspace_root": "",         # Agent 工作区沙箱根目录（文件工具唯一可访问范围）；留空禁用全部文件工具
-    "agent_write_tools_enabled": False, # 是否启用 Agent 写文件工具（write/edit/make_dir/delete/run_shell 中除 shell 外的全部）
-    "agent_run_shell_enabled": False,   # 是否启用 Agent shell 执行工具（akm_run_shell，独立于写工具，默认关闭）
-    "agent_run_shell_sandbox": True,    # 启用后 akm_run_shell 用 macOS seatbelt 沙箱隔离 shell 子进程（只读工作区与敏感路径放行受限；探测不到 API 时自动退回普通执行）
-    "agent_git_enabled": False,         # 是否启用 Agent git 工具（akm_run_git，仅执行固定 operation）
     "agent_email_enabled": False,       # 是否启用 Agent 发邮件工具（akm_send_email）
     "agent_notify_enabled": True,       # 是否启用 Agent 原生通知工具（akm_send_notification，macOS 系统通知）
     "agent_native_tools_enabled": True, # 是否启用 Agent 原生系统工具（akm_clipboard_get/akm_clipboard_set/akm_system_info/akm_open/akm_frontmost_app：剪贴板读写、系统信息、打开 URL/文件/应用、查询前台应用）
@@ -108,15 +104,8 @@ DEFAULTS = {
     "agent_tool_gateway_enabled": True,  # 工具按需加载：注册工具数超过阈值时，只下发常用工具 + akm_list_tools/akm_call_tool 两个网关工具（默认开启，设 false 回到全量下发）
     "agent_tool_gateway_threshold": 10,  # 工具按需加载的触发阈值：本次可下发的服务端工具数大于该值时才折叠（1~100）
     "agent_skills_dir": "~/.agents/skills",  # Agent Skill 目录：其下每个子目录放一份 SKILL.md；索引注入系统提示，正文由 akm_load_skill 按需读取；留空关闭该能力
-    "agent_mcp_enabled": False,          # 是否把 akm_load_mcp 注册为主 Agent 工具（默认关闭：MCP 服务器能绕过写/shell 等全部安全开关，必须显式启用）
     "agent_mcp_config_path": "~/.pi/agent/mcp.json",  # MCP 服务器配置（mcpServers 格式）；与 PI 等客户端共用，留空关闭
-    "agent_mcp_allowed_servers": "",     # MCP 服务器白名单（逗号分隔）；留空表示不额外限制，仅由 agent_mcp_enabled 把关
     "agent_mcp_timeout_sec": 60,         # MCP 单次请求超时（秒）；stdio 服务器首次启动可能拉包，留宽
-    "agent_api_token": "",              # /v1/agent 请求鉴权 token（Bearer）；留空表示不校验
-    "agent_default_instructions": (
-        "数学公式请使用 KaTeX 语法返回：行内公式用 \\(...\\)，"
-        "独立公式用 \\[...\\]；公式内容请直接给出，不要用代码块包裹。"
-    ),  # Agent 默认系统指令（客户端未传 instructions 时使用）
     "tavily_api_key": "",               # Tavily 联网搜索 API Key（Agent 内置 tavily_search 工具使用）
     # Key 管理
     "rate_limit_cooldown_sec": 60,      # 限流冷却秒数，被 429 后多久恢复可用
@@ -145,10 +134,6 @@ AGENT_GROUP_KEYS: list[str] = [
     "agent_layout_max_blocks",
     "agent_upload_dir",
     "agent_workspace_root",
-    "agent_write_tools_enabled",
-    "agent_run_shell_enabled",
-    "agent_run_shell_sandbox",
-    "agent_git_enabled",
     "agent_email_enabled",
     "agent_notify_enabled",
     "agent_native_tools_enabled",
@@ -171,12 +156,8 @@ AGENT_GROUP_KEYS: list[str] = [
     "agent_tool_gateway_enabled",
     "agent_tool_gateway_threshold",
     "agent_skills_dir",
-    "agent_mcp_enabled",
     "agent_mcp_config_path",
-    "agent_mcp_allowed_servers",
     "agent_mcp_timeout_sec",
-    "agent_api_token",
-    "agent_default_instructions",
     "tavily_api_key",
 ]
 
@@ -331,11 +312,7 @@ def load_config() -> dict:
     merged["agent_layout_timeout_sec"] = max(1.0, min(120.0, _safe_float(merged.get("agent_layout_timeout_sec"), 30.0)))
     merged["agent_layout_max_retries"] = max(0, min(3, _safe_int(merged.get("agent_layout_max_retries"), 1)))
     merged["agent_layout_max_blocks"] = max(1, min(40, _safe_int(merged.get("agent_layout_max_blocks"), 12)))
-    # Agent 文件工具开关：布尔归一化，防止配置为字符串/数字时误判
-    merged["agent_write_tools_enabled"] = merged.get("agent_write_tools_enabled") is True
-    merged["agent_run_shell_enabled"] = merged.get("agent_run_shell_enabled") is True
-    merged["agent_run_shell_sandbox"] = merged.get("agent_run_shell_sandbox") is True
-    merged["agent_git_enabled"] = merged.get("agent_git_enabled") is True
+    # Agent 工具开关：布尔归一化，防止配置为字符串/数字时误判
     merged["agent_email_enabled"] = merged.get("agent_email_enabled") is True
     merged["agent_notify_enabled"] = merged.get("agent_notify_enabled") is not False
     merged["agent_native_tools_enabled"] = merged.get("agent_native_tools_enabled") is not False
@@ -350,8 +327,7 @@ def load_config() -> dict:
     # 防止非法值把「折叠」变成恒定行为或彻底失效。
     merged["agent_tool_gateway_enabled"] = merged.get("agent_tool_gateway_enabled") is not False
     merged["agent_tool_gateway_threshold"] = max(1, min(100, _safe_int(merged.get("agent_tool_gateway_threshold"), 10)))
-    # MCP：默认关闭（能绕过写/shell 沙箱，必须显式启用）；超时夹到 5~600 秒
-    merged["agent_mcp_enabled"] = merged.get("agent_mcp_enabled") is True
+    # MCP：超时夹到 5~600 秒
     merged["agent_mcp_timeout_sec"] = max(5, min(600, _safe_int(merged.get("agent_mcp_timeout_sec"), 60)))
     # Key 管理
     merged["rate_limit_cooldown_sec"] = max(1, int(merged.get("rate_limit_cooldown_sec", 60) or 60))
@@ -423,10 +399,6 @@ def save_config(data: dict) -> None:
     current["agent_layout_timeout_sec"] = max(1.0, min(120.0, _safe_float(current.get("agent_layout_timeout_sec"), 30.0)))
     current["agent_layout_max_retries"] = max(0, min(3, _safe_int(current.get("agent_layout_max_retries"), 1)))
     current["agent_layout_max_blocks"] = max(1, min(40, _safe_int(current.get("agent_layout_max_blocks"), 12)))
-    current["agent_write_tools_enabled"] = current.get("agent_write_tools_enabled") is True
-    current["agent_run_shell_enabled"] = current.get("agent_run_shell_enabled") is True
-    current["agent_run_shell_sandbox"] = current.get("agent_run_shell_sandbox") is True
-    current["agent_git_enabled"] = current.get("agent_git_enabled") is True
     current["agent_email_enabled"] = current.get("agent_email_enabled") is True
     current["agent_notify_enabled"] = current.get("agent_notify_enabled") is not False
     current["agent_native_tools_enabled"] = current.get("agent_native_tools_enabled") is not False
@@ -439,7 +411,6 @@ def save_config(data: dict) -> None:
     current["agent_tool_retry_max_retries"] = max(0, _safe_int(current.get("agent_tool_retry_max_retries"), 1))
     current["agent_tool_gateway_enabled"] = current.get("agent_tool_gateway_enabled") is not False
     current["agent_tool_gateway_threshold"] = max(1, min(100, _safe_int(current.get("agent_tool_gateway_threshold"), 10)))
-    current["agent_mcp_enabled"] = current.get("agent_mcp_enabled") is True
     current["agent_mcp_timeout_sec"] = max(5, min(600, _safe_int(current.get("agent_mcp_timeout_sec"), 60)))
     # Key 管理
     current["rate_limit_cooldown_sec"] = max(1, int(current.get("rate_limit_cooldown_sec", 60) or 60))

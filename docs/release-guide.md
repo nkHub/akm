@@ -96,6 +96,7 @@ from akm import __version__
 
 服务器端可以新增一个 `/api/version` 端点供前端和外部检查使用，关于页面通过 API 动态获取。
 
+**agent-chat 权限限制移除（同一 v0.1.57 序列）**：只改 `akm/agent_runtime/{router,tools,loop,mcp_client}.py`、`akm/{config,server}.py`、`akm/tasks/router.py`、`akm/flow/router.py`、`akm/agent_runtime/agent.md`、`plugins/agent_chat/README.md`、测试与文档，**无新增模板 / 静态文件**，`setup.py` 的 `DATA_FILES` 与 `includes` 均无需变更，**无版本 bump**（仍 v0.1.57，`uv.lock` 未动）、**插件包版本仍 0.1.19**、`plugins/agent_chat/dist` 无需重建（前端无改动）。**删除的配置项**：`agent_api_token`、`agent_write_tools_enabled`、`agent_run_shell_enabled`、`agent_run_shell_sandbox`、`agent_git_enabled`、`agent_mcp_enabled`、`agent_mcp_allowed_servers`、`agent_sensitive_path_guard`；老 `config.json` 里残留的这些键在下次写配置时会被丢弃，不影响启动。**对外行为变化（无开关可回退）**：`/v1/agent`、`/v1/agent/config`、`/v1/agent/compact`、`/v1/tasks`、`/v1/flow` 不再校验 token；写 / shell / git / MCP 工具始终注册；shell 无 seatbelt 沙箱、敏感文件与整目录不再拦截。发版说明必须写明这一点，并确认服务只监听可信网络。另：`/v1/agent` 的 multipart 单 part 上限由 Starlette 默认 1MB 抬到 20MB（`server.py` 的 `images/edits` 同样处理），>1MB 图片上传不再报 `Part exceeded maximum size of 1024KB`。
 ---
 
 ## 二、打包流程

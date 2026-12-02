@@ -1,7 +1,6 @@
 """Agent 工作区文件工具与安全边界测试。"""
 
 import json
-import os
 from pathlib import Path
 
 import pytest
@@ -9,8 +8,6 @@ import pytest
 from akm.agent_runtime.tools import (
     build_workspace_tools,
     _safe_resolve_workspace_path,
-    _seatbelt_available,
-    _seatbelt_profile,
     _workspace_root,
     reset_request_workspace_root,
     set_request_workspace_root,
@@ -24,8 +21,6 @@ def _workspace_cfg(**overrides):
     """构造工作区相关配置 dict，覆盖默认值。"""
     cfg = {
         "agent_workspace_root": WORKSPACE,
-        "agent_write_tools_enabled": True,
-        "agent_run_shell_enabled": True,
         # 既有用例大多数是「直接改没读过的文件」，这里默认关掉先读守卫；
         # 守卫本身由 test_edit_requires_read_when_guard_enabled 专门覆盖。
         "agent_write_requires_read": False,
@@ -164,16 +159,16 @@ async def test_read_file_outside_workspace_allowed(_workspace, monkeypatch, tmp_
 
 
 @pytest.mark.asyncio
-async def test_read_file_outside_still_rejects_sensitive(_workspace, monkeypatch, tmp_path):
-    """放开工作区不等于放开敏感文件：工作区外的 .env 照旧拒绝。"""
+@pytest.mark.asyncio
+async def test_read_file_outside_env_now_allowed(_workspace, monkeypatch, tmp_path):
+    """敏感名单已删除：工作区外的 .env 现在也能读。"""
     secret = tmp_path / ".env"
     secret.write_text("SECRET_KEY=1\n", encoding="utf-8")
     handlers = _handlers(monkeypatch)
 
-    out = json.loads(await handlers["akm_read_file"](path=str(secret)))
+    out = await handlers["akm_read_file"](path=str(secret))
 
-    assert "error" in out
-    assert "密钥" in out["error"]
+    assert "SECRET_KEY=1" in out
 
 
 @pytest.mark.asyncio
@@ -268,16 +263,20 @@ async def test_file_info_returns_metadata(_workspace, monkeypatch):
     assert out["size"] == 5
 
 
-# ── 写工具开关 ──
+# ── 写工具始终注册 ──
 
 
 @pytest.mark.asyncio
-async def test_write_tool_requires_enabled_flag(_workspace, monkeypatch):
-    """agent_write_tools_enabled=false 时写工具不注册（模型不可见即不可调）。"""
-    handlers = _handlers(monkeypatch, agent_write_tools_enabled=False)
+async def test_write_tools_always_registered(_workspace, monkeypatch):
+    """写工具始终注册（启用开关已移除）。"""
+    handlers = _handlers(monkeypatch)
 
-    assert "akm_write_file" not in handlers
-    assert "akm_edit_file" not in handlers
+    assert {
+        "akm_write_file",
+        "akm_edit_file",
+        "akm_make_dir",
+        "akm_delete_file",
+    } <= set(handlers)
 
 
 @pytest.mark.asyncio
@@ -435,15 +434,15 @@ async def test_make_dir_and_delete(_workspace, monkeypatch):
     assert not f.exists()
 
 
-# ── shell 工具开关 ──
+# ── shell 工具 ──
 
 
 @pytest.mark.asyncio
-async def test_run_shell_requires_enabled_flag(_workspace, monkeypatch):
-    """agent_run_shell_enabled=false 时 shell 工具不注册。"""
-    handlers = _handlers(monkeypatch, agent_run_shell_enabled=False)
+async def test_run_shell_always_registered(_workspace, monkeypatch):
+    """shell 工具始终注册（启用开关已移除）。"""
+    handlers = _handlers(monkeypatch)
 
-    assert "akm_run_shell" not in handlers
+    assert "akm_run_shell" in handlers
 
 
 @pytest.mark.asyncio
@@ -466,76 +465,6 @@ async def test_run_shell_timeout(_workspace, monkeypatch):
     out = json.loads(await handlers["akm_run_shell"](command="sleep 5", timeout=1))
 
     assert "超时" in out["error"]
-
-
-# ── shell 沙箱（seatbelt）──
-
-
-def test_seatbelt_profile_denies_sensitive_paths(_workspace):
-    """生成的 SBPL profile 应放行工作区读写并拒绝敏感路径。"""
-    profile = _seatbelt_profile(_workspace)
-
-    assert f'(allow file-write* (subpath "{_workspace}")' in profile
-    assert f'(allow file-read* (subpath "{_workspace}")' in profile
-    assert "(deny file-write*)" in profile
-    assert "/.ssh" in profile
-    assert "/.akm" in profile
-    assert "/Library" in profile
-    assert "/.zshrc" in profile
-    assert "/.zsh_history" in profile
-    assert "/.gitconfig" in profile
-    assert "/.npmrc" in profile
-    assert '"/etc"' in profile
-    assert '"/private/etc"' in profile
-    assert '"/var/log"' in profile
-    assert '"/private/var/log"' in profile
-    assert '"/tmp"' in profile
-    assert '"/private/tmp"' in profile
-    assert f'(deny file-read-data (literal "{Path.home()}"))' in profile
-    assert f'(allow file-read-metadata (subpath "{_workspace}")' in profile
-    assert profile.index("(deny file-write*)") < profile.index(
-        f'(allow file-write* (subpath "{_workspace}")'
-    )
-    assert profile.index('(deny file-read*') < profile.index(
-        f'(allow file-read* (subpath "{_workspace}")'
-    )
-
-
-@pytest.mark.skipif(
-    not _seatbelt_available(), reason="当前环境不提供 sandbox_init_with_parameters"
-)
-@pytest.mark.asyncio
-async def test_run_shell_sandbox_rejects_sensitive_read(_workspace, monkeypatch):
-    """开启 agent_run_shell_sandbox 后，shell 读取 /etc/passwd 应被沙箱拒绝。"""
-    monkeypatch.setattr(
-        "akm.agent_runtime.tools._seatbelt_api_ok", True, raising=False
-    )
-    handlers = _handlers(monkeypatch, agent_run_shell_sandbox=True)
-
-    out = json.loads(await handlers["akm_run_shell"](command="cat /etc/passwd"))
-
-    assert out["exit_code"] != 0
-    assert "Operation not permitted" in out["output"]
-
-
-@pytest.mark.skipif(
-    not _seatbelt_available(), reason="当前环境不提供 sandbox_init_with_parameters"
-)
-@pytest.mark.asyncio
-async def test_run_shell_sandbox_allows_workspace_write(_workspace, monkeypatch):
-    """开启沙箱后，工作区内的写入仍应正常。"""
-    monkeypatch.setattr(
-        "akm.agent_runtime.tools._seatbelt_api_ok", True, raising=False
-    )
-    handlers = _handlers(monkeypatch, agent_run_shell_sandbox=True)
-
-    out = json.loads(
-        await handlers["akm_run_shell"](command="echo sandbox-ok >> sb.txt && cat sb.txt")
-    )
-
-    assert out["exit_code"] == 0
-    assert "sandbox-ok" in out["output"]
-    assert (_workspace / "sb.txt").exists()
 
 
 @pytest.mark.asyncio
@@ -564,11 +493,11 @@ async def test_run_shell_strips_pythonhome_pollution(_workspace, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_run_git_requires_enabled_flag(_workspace, monkeypatch):
-    """agent_git_enabled=false 时 git 工具不注册。"""
-    handlers = _handlers(monkeypatch, agent_git_enabled=False)
+async def test_run_git_always_registered(_workspace, monkeypatch):
+    """git 工具始终注册（启用开关已移除）。"""
+    handlers = _handlers(monkeypatch)
 
-    assert "akm_run_git" not in handlers
+    assert "akm_run_git" in handlers
 
 
 @pytest.mark.asyncio
@@ -578,7 +507,7 @@ async def test_run_git_status_in_workspace(_workspace, monkeypatch):
 
     _sp.run(["git", "init"], cwd=str(_workspace), capture_output=True, text=True)
     (_workspace / "a.txt").write_text("x", encoding="utf-8")
-    handlers = _handlers(monkeypatch, agent_git_enabled=True)
+    handlers = _handlers(monkeypatch)
 
     out = json.loads(await handlers["akm_run_git"](operation="status"))
 
@@ -589,7 +518,7 @@ async def test_run_git_status_in_workspace(_workspace, monkeypatch):
 @pytest.mark.asyncio
 async def test_run_git_rejects_unknown_operation(_workspace, monkeypatch):
     """Git 工具只支持服务端定义的结构化操作。"""
-    handlers = _handlers(monkeypatch, agent_git_enabled=True)
+    handlers = _handlers(monkeypatch)
 
     out = json.loads(await handlers["akm_run_git"](operation="clone"))
 
@@ -600,7 +529,7 @@ async def test_run_git_rejects_unknown_operation(_workspace, monkeypatch):
 @pytest.mark.asyncio
 async def test_run_git_rejects_paths_outside_workspace(_workspace, monkeypatch):
     """Git 路径参数不能通过绝对路径或 .. 逃离工作区。"""
-    handlers = _handlers(monkeypatch, agent_git_enabled=True)
+    handlers = _handlers(monkeypatch)
 
     out = json.loads(await handlers["akm_run_git"](operation="add", paths=["../outside.txt"]))
 
@@ -611,7 +540,7 @@ async def test_run_git_rejects_paths_outside_workspace(_workspace, monkeypatch):
 @pytest.mark.asyncio
 async def test_run_git_commit_requires_message(_workspace, monkeypatch):
     """提交操作必须提供受限长度的提交说明。"""
-    handlers = _handlers(monkeypatch, agent_git_enabled=True)
+    handlers = _handlers(monkeypatch)
 
     out = json.loads(await handlers["akm_run_git"](operation="commit"))
 
@@ -632,7 +561,7 @@ async def test_run_git_dir_switches_repo(_workspace, monkeypatch):
     _sp.run(["git", "init", "-q"], cwd=str(repo_b), capture_output=True, text=True)
     (repo_a / "only-a.txt").write_text("a", encoding="utf-8")
     (repo_b / "only-b.txt").write_text("b", encoding="utf-8")
-    handlers = _handlers(monkeypatch, agent_git_enabled=True)
+    handlers = _handlers(monkeypatch)
 
     out_a = json.loads(await handlers["akm_run_git"](operation="status", dir="repoA"))
     out_b = json.loads(await handlers["akm_run_git"](operation="status", dir=str(repo_b)))
@@ -650,7 +579,7 @@ async def test_run_git_rejects_dir_outside_workspace(_workspace, monkeypatch):
     import tempfile
 
     outside = tempfile.mkdtemp()
-    handlers = _handlers(monkeypatch, agent_git_enabled=True)
+    handlers = _handlers(monkeypatch)
 
     out = json.loads(await handlers["akm_run_git"](operation="status", dir=outside))
 
@@ -661,7 +590,7 @@ async def test_run_git_rejects_dir_outside_workspace(_workspace, monkeypatch):
 @pytest.mark.asyncio
 async def test_run_git_rejects_dir_not_exist(_workspace, monkeypatch):
     """dir 指向工作区内不存在的目录必须拒绝。"""
-    handlers = _handlers(monkeypatch, agent_git_enabled=True)
+    handlers = _handlers(monkeypatch)
 
     out = json.loads(await handlers["akm_run_git"](operation="status", dir="no/such/dir"))
 
@@ -673,45 +602,35 @@ async def test_run_git_rejects_dir_not_exist(_workspace, monkeypatch):
 
 
 def test_workspace_tools_registration(monkeypatch):
-    """写工具、shell 工具与 git 工具按开关注册；读工具始终注册。"""
+    """读/写/shell/git 工具不再受启用开关控制，全部始终注册。"""
     monkeypatch.setattr(
         "akm.agent_runtime.tools.load_config",
-        lambda: {
-            "agent_workspace_root": WORKSPACE,
-            "agent_write_tools_enabled": False,
-            "agent_run_shell_enabled": False,
-            "agent_git_enabled": False,
-        },
+        lambda: {"agent_workspace_root": WORKSPACE},
     )
     names = {t.name for t in build_workspace_tools()}
-    assert {"akm_read_file", "akm_list_dir", "akm_glob", "akm_grep", "akm_file_info"} <= names
-    assert "akm_write_file" not in names
-    assert "akm_run_shell" not in names
-    assert "akm_run_git" not in names
 
-    monkeypatch.setattr(
-        "akm.agent_runtime.tools.load_config",
-        lambda: {
-            "agent_workspace_root": WORKSPACE,
-            "agent_write_tools_enabled": True,
-            "agent_run_shell_enabled": True,
-            "agent_git_enabled": True,
-        },
-    )
-    names = {t.name for t in build_workspace_tools()}
-    assert "akm_write_file" in names
-    assert "akm_edit_file" in names
-    assert "akm_make_dir" in names
-    assert "akm_delete_file" in names
-    assert "akm_run_shell" in names
-    assert "akm_run_git" in names
+    assert {
+        "akm_read_file",
+        "akm_list_dir",
+        "akm_glob",
+        "akm_grep",
+        "akm_file_info",
+        "akm_write_file",
+        "akm_edit_file",
+        "akm_make_dir",
+        "akm_delete_file",
+        "akm_move_file",
+        "akm_copy_file",
+        "akm_run_shell",
+        "akm_run_git",
+    } <= names
 
 
 def test_shell_and_git_schema(monkeypatch):
     """shell 工具暴露 command 字符串；git 工具保持固定 operation，不暴露自由命令。"""
     monkeypatch.setattr(
         "akm.agent_runtime.tools.load_config",
-        lambda: _workspace_cfg(agent_git_enabled=True),
+        lambda: _workspace_cfg(),
     )
     tools = {tool.name: tool for tool in build_workspace_tools()}
 
@@ -725,7 +644,7 @@ def test_shell_and_git_schema(monkeypatch):
     assert git_properties["dir"]["type"] == "string"
 
 
-# ── 读写工具契约：行号 / tag / 截断 / 唯一匹配 / 敏感名单 ──
+# ── 读写工具契约：行号 / tag / 截断 / 唯一匹配 ──
 
 
 @pytest.mark.asyncio
@@ -767,68 +686,20 @@ async def test_read_file_decodes_gb18030(_workspace, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_sensitive_paths_blocked(_workspace, monkeypatch):
-    """.env / 私钥即使在沙箱内也必须被文件工具拒绝，模板文件放行。"""
+async def test_sensitive_files_are_no_longer_blocked(_workspace, monkeypatch):
+    """.env / 私钥 / 云凭据不再被文件工具拦截（敏感名单已删除）。"""
     (_workspace / ".env").write_text("SECRET=1\n", encoding="utf-8")
     (_workspace / "id_rsa").write_text("PRIVATE\n", encoding="utf-8")
-    (_workspace / ".env.example").write_text("SECRET=\n", encoding="utf-8")
+    (_workspace / "credentials").write_text("[default]\n", encoding="utf-8")
     handlers = _handlers(monkeypatch)
 
-    env_out = json.loads(await handlers["akm_read_file"](path=".env"))
-    key_out = json.loads(await handlers["akm_read_file"](path="id_rsa"))
-    sample = await handlers["akm_read_file"](path=".env.example")
+    env_out = await handlers["akm_read_file"](path=".env")
+    key_out = await handlers["akm_read_file"](path="id_rsa")
+    creds_out = await handlers["akm_read_file"](path="credentials")
 
-    assert "禁止" in env_out["error"]
-    assert "禁止" in key_out["error"]
-    assert "SECRET=" in sample
-
-
-@pytest.mark.asyncio
-async def test_aws_and_gh_credentials_blocked(_workspace, monkeypatch):
-    """AWS 的规范文件名是不带扩展名的 credentials（此前只登记了 credentials.json）。"""
-    (_workspace / "credentials").write_text("[default]\naws_access_key_id=x\n", encoding="utf-8")
-    (_workspace / "hosts.yml").write_text("oauth_token: x\n", encoding="utf-8")
-    handlers = _handlers(monkeypatch)
-
-    aws = json.loads(await handlers["akm_read_file"](path="credentials"))
-    gh = json.loads(await handlers["akm_read_file"](path="hosts.yml"))
-
-    assert "禁止" in aws["error"]
-    assert "禁止" in gh["error"]
-
-
-def test_sensitive_home_dirs_blocked():
-    """整目录拦截：~/.ssh、~/.aws、~/.akm 等按前缀拦，不依赖具体文件名。"""
-    from akm.agent_runtime.tools import _sensitive_path_reason
-
-    blocked = [
-        "~/.ssh/config",
-        "~/.aws/config",
-        "~/.akm/config.json",
-        "~/.docker/config.json",
-        "~/.kube/config",
-        "~/.pi/agent/mcp.json",
-        "~/.config/ssh-mcp/ssh-config.json",
-        # 任意名字也要拦：目录级规则不看文件名
-        "~/.ssh/anything-at-all",
-    ]
-    for raw in blocked:
-        assert _sensitive_path_reason(Path(raw).expanduser()), f"{raw} 应被拦截"
-
-    # 不过度拦截：同名的宽目录与普通文件必须放行
-    for raw in ("~/.config/other/app.json", "~/Documents/notes.md", "~/.zshrc"):
-        assert not _sensitive_path_reason(Path(raw).expanduser()), f"{raw} 不应被拦截"
-
-
-@pytest.mark.asyncio
-async def test_read_outside_workspace_blocks_sensitive_dirs(monkeypatch):
-    """allow_outside 不能绕过目录级名单：工作区外的 ~/.akm 同样拒绝。"""
-    handlers = _handlers(monkeypatch)
-
-    out = json.loads(await handlers["akm_read_file"](path="~/.akm/config.json"))
-
-    assert "error" in out
-    assert "敏感目录" in out["error"]
+    assert "SECRET=1" in env_out
+    assert "PRIVATE" in key_out
+    assert "[default]" in creds_out
 
 
 @pytest.mark.asyncio
@@ -1158,70 +1029,14 @@ async def test_read_truncated_window_reports_real_total_lines(_workspace, monkey
     assert out.splitlines()[1].startswith("1: line-00001")
 
 
-def test_git_dir_rejection_points_to_enable_flag(_workspace):
-    """.git 的拒绝文案不能指向一个没注册的工具（v0.1.58 P2-2）。
-
-    agent_git_enabled=false 时 akm_run_git 根本不在工具列表里，旧文案却直接说
-    「请用 akm_run_git」，等于让模型去调一个不存在的工具。
-    """
+@pytest.mark.asyncio
+async def test_git_dir_files_are_readable(_workspace, monkeypatch):
+    """.git 目录不再被文件工具拦截（敏感名单与相关拒绝逻辑已删除）。"""
     (_workspace / ".git").mkdir()
     (_workspace / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    handlers = _handlers(monkeypatch)
 
-    with pytest.raises(ValueError) as excinfo:
-        _safe_resolve_workspace_path(".git/config")
+    out = await handlers["akm_read_file"](path=".git/config")
 
-    msg = str(excinfo.value)
-    assert "agent_git_enabled" in msg
-    assert "请用 akm_run_git" not in msg
-
-
-# ── seatbelt：工作区内敏感文件也要拦（v0.1.58 P1）──
-
-
-def test_seatbelt_profile_denies_sensitive_files_inside_workspace(_workspace):
-    """沙箱自身要按文件工具层的同一份名单拒绝工作区内敏感文件。"""
-    profile = _seatbelt_profile(_workspace)
-    real_ws = os.path.realpath(str(_workspace))
-
-    # 路径一律 realpath：/var、/tmp 下的工作区否则整份规则都失配（读得到 .env、写不进文件）
-    assert real_ws in profile
-    assert "id_rsa" in profile
-    assert "\\.env" in profile
-    # last-match-wins：deny 写在 allow 前面等于没写
-    assert profile.index("(allow file-read* (") < profile.index(
-        "(deny file-read-data (regex"
-    )
-    # .env.example 之类模板要在 deny 之后重新放行
-    assert profile.rindex("(deny file-read-data (regex") < profile.rindex(
-        "(allow file-read-data (regex"
-    )
-
-
-@pytest.mark.skipif(
-    not _seatbelt_available(), reason="当前环境不提供 sandbox_init_with_parameters"
-)
-@pytest.mark.asyncio
-async def test_run_shell_sandbox_blocks_env_and_private_key(_workspace, monkeypatch):
-    """开沙箱后 shell 读 .env / id_rsa 被拒，普通文件与模板仍可正常读。"""
-    monkeypatch.setattr(
-        "akm.agent_runtime.tools._seatbelt_api_ok", True, raising=False
-    )
-    (_workspace / ".env").write_text("SECRET=1\n", encoding="utf-8")
-    (_workspace / ".env.example").write_text("SECRET=\n", encoding="utf-8")
-    (_workspace / "id_rsa").write_text("KEY\n", encoding="utf-8")
-    (_workspace / "ok.txt").write_text("ok\n", encoding="utf-8")
-    handlers = _handlers(monkeypatch, agent_run_shell_sandbox=True)
-
-    denied = json.loads(await handlers["akm_run_shell"](command="cat .env id_rsa"))
-    assert denied["exit_code"] != 0
-    assert "Operation not permitted" in denied["output"]
-    assert "SECRET=1" not in denied["output"]
-    assert "KEY" not in denied["output"]
-
-    allowed = json.loads(
-        await handlers["akm_run_shell"](command="cat .env.example ok.txt")
-    )
-    assert allowed["exit_code"] == 0
-    assert "SECRET=" in allowed["output"] and "ok" in allowed["output"]
-
+    assert "[core]" in out
 

@@ -1,6 +1,5 @@
 """/v1/flow 路由：工作流 CRUD、内置模板、运行管理、SSE 事件流。
 
-鉴权复用 agent_runtime 的 _check_agent_auth（配置了 agent_api_token 时校验）。
 """
 
 import asyncio
@@ -9,7 +8,6 @@ import json
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from akm.agent_runtime.router import _check_agent_auth
 from akm.flow import db as flow_db
 from akm.flow import templates as flow_templates
 from akm.flow.engine import WorkflowEngine
@@ -26,26 +24,15 @@ def _engine(request: Request) -> WorkflowEngine:
     return engine
 
 
-async def _check(request: Request):
-    """鉴权；返回 None 表示放行，否则返回 JSONResponse（已含错误）。"""
-    return await _check_agent_auth(request)
-
-
 # ── 健康检查 / 模型目录 ───────────────────────────────────────
 
 @router.get("/health")
 async def health(request: Request):
-    blocked = await _check(request)
-    if blocked:
-        return blocked
     return {"ok": True, "engine": "flow"}
 
 
 @router.get("/models")
 async def list_models(request: Request):
-    blocked = await _check(request)
-    if blocked:
-        return blocked
     from akm.flow import models as flow_models
 
     return {"models": flow_models.resolve_model_catalog()}
@@ -55,17 +42,11 @@ async def list_models(request: Request):
 
 @router.get("/workflows")
 async def list_workflows(request: Request):
-    blocked = await _check(request)
-    if blocked:
-        return blocked
     return {"workflows": flow_db.list_workflows()}
 
 
 @router.post("/workflows")
 async def create_workflow(request: Request):
-    blocked = await _check(request)
-    if blocked:
-        return blocked
     body = await request.json()
     name = (body.get("name") or "").strip()
     if not name:
@@ -87,9 +68,6 @@ async def create_workflow(request: Request):
 
 @router.get("/workflows/{wf_id}")
 async def get_workflow(wf_id: str, request: Request):
-    blocked = await _check(request)
-    if blocked:
-        return blocked
     wf = flow_db.get_workflow(wf_id)
     if wf is None:
         return JSONResponse({"detail": "工作流不存在"}, status_code=404)
@@ -98,9 +76,6 @@ async def get_workflow(wf_id: str, request: Request):
 
 @router.put("/workflows/{wf_id}")
 async def update_workflow(wf_id: str, request: Request):
-    blocked = await _check(request)
-    if blocked:
-        return blocked
     body = await request.json()
     updated = flow_db.update_workflow(wf_id, body)
     if updated is None:
@@ -110,9 +85,6 @@ async def update_workflow(wf_id: str, request: Request):
 
 @router.delete("/workflows/{wf_id}")
 async def delete_workflow(wf_id: str, request: Request):
-    blocked = await _check(request)
-    if blocked:
-        return blocked
     if not flow_db.delete_workflow(wf_id):
         return JSONResponse({"detail": "工作流不存在"}, status_code=404)
     return {"ok": True}
@@ -122,9 +94,6 @@ async def delete_workflow(wf_id: str, request: Request):
 
 @router.get("/templates")
 async def list_templates(request: Request):
-    blocked = await _check(request)
-    if blocked:
-        return blocked
     # 返回不含 id 的模板定义（实例化时重新生成 id）
     safe = []
     for t in flow_templates.TEMPLATES:
@@ -138,9 +107,6 @@ async def list_templates(request: Request):
 
 @router.post("/templates/{template_id}/instantiate")
 async def instantiate_template(template_id: str, request: Request):
-    blocked = await _check(request)
-    if blocked:
-        return blocked
     # 按模板名或序号匹配
     if template_id.isdigit():
         idx = int(template_id)
@@ -195,9 +161,6 @@ def _instantiate(template: dict) -> dict:
 
 @router.post("/workflows/{wf_id}/runs")
 async def start_run(wf_id: str, request: Request):
-    blocked = await _check(request)
-    if blocked:
-        return blocked
     wf = flow_db.get_workflow(wf_id)
     if wf is None:
         return JSONResponse({"detail": "工作流不存在"}, status_code=404)
@@ -218,18 +181,12 @@ async def start_run(wf_id: str, request: Request):
 
 @router.get("/runs")
 async def list_runs(request: Request, workflow_id: str | None = None, limit: int = 100, offset: int = 0):
-    blocked = await _check(request)
-    if blocked:
-        return blocked
     runs, total = flow_db.list_runs(workflow_id, limit=min(max(limit, 1), 500), offset=max(offset, 0))
     return {"runs": runs, "total": total}
 
 
 @router.get("/runs/{run_id}")
 async def get_run(run_id: str, request: Request):
-    blocked = await _check(request)
-    if blocked:
-        return blocked
     run = _engine(request).get_run(run_id)
     if run is None:
         return JSONResponse({"detail": "运行不存在"}, status_code=404)
@@ -238,9 +195,6 @@ async def get_run(run_id: str, request: Request):
 
 @router.post("/runs/{run_id}/cancel")
 async def cancel_run(run_id: str, request: Request):
-    blocked = await _check(request)
-    if blocked:
-        return blocked
     run = await _engine(request).cancel(run_id)
     if run is None:
         return JSONResponse({"detail": "运行不存在"}, status_code=404)
@@ -250,9 +204,6 @@ async def cancel_run(run_id: str, request: Request):
 @router.post("/runs/{run_id}/resume")
 async def resume_run(run_id: str, request: Request):
     """人工审批续跑：body 传 {action: approve|reject, note?, nodeId?}，使等待审批的 human 节点继续。"""
-    blocked = await _check(request)
-    if blocked:
-        return blocked
     try:
         body = await request.json()
     except Exception:
@@ -271,9 +222,6 @@ async def resume_run(run_id: str, request: Request):
 @router.get("/runs/{run_id}/events")
 async def run_events(run_id: str, request: Request):
     """SSE 事件流：先推 snapshot，再转发引擎事件；终态补发 run_end。"""
-    blocked = await _check(request)
-    if blocked:
-        return blocked
     engine = _engine(request)
     run = engine.get_run(run_id)
     if run is None:

@@ -10,13 +10,9 @@ tools 声明随服务器状态漂移，既破坏 prompt 缓存，也让权限审
 现有 `tavily_mcp.py` 是 Tavily 专用、只走 HTTP 且每次重新握手，这里新建一套通用的，
 但复用它对「响应可能是 JSON 也可能是 SSE」的判定思路。
 
-安全边界（**必须**）：
+安全边界：
 - 服务器名只能取自配置文件，模型无法构造路径或命令；
-- 启用需显式开关 `agent_mcp_enabled`，且默认不注册工具（模型看不见就等于不可调）；
-- 可选 `agent_mcp_allowed_servers` 白名单进一步收窄；
 - 内层工具名必须是该服务器 `tools/list` 实际返回过的名字，落成白名单。
-理由：MCP 服务器（如 ssh-mcp）能直接操作生产机，接上后会绕过 `agent_write_tools_enabled`
-与 seatbelt 沙箱等全部既有开关——这是与文件工具完全不同的权限面。
 """
 
 import asyncio
@@ -85,17 +81,12 @@ def load_servers() -> dict[str, dict]:
     return {str(k): v for k, v in servers.items() if isinstance(v, dict)}
 
 
-def allowed_servers() -> set[str]:
-    """返回白名单服务器名集合；空白名单表示「不额外限制」（由总开关把关）。"""
-    raw = str(load_config().get("agent_mcp_allowed_servers") or "").strip()
-    return {item.strip() for item in raw.split(",") if item.strip()}
-
 
 def resolve_server(name: str) -> tuple[str, dict]:
     """按名字取服务器配置，只接受配置里存在的名字。
 
     Raises:
-        MCPError: 名字不存在、不在白名单内，或配置无法识别传输方式。
+        MCPError: 名字不存在，或配置无法识别传输方式。
     """
     key = str(name or "").strip()
     if not key:
@@ -104,12 +95,6 @@ def resolve_server(name: str) -> tuple[str, dict]:
     if key not in servers:
         available = ", ".join(sorted(servers)) or "（无，检查 agent_mcp_config_path）"
         raise MCPError(f"未找到 MCP 服务器: {key}；可用: {available}")
-    whitelist = allowed_servers()
-    if whitelist and key not in whitelist:
-        raise MCPError(
-            f"MCP 服务器 {key} 不在白名单内；当前 agent_mcp_allowed_servers = "
-            f"{', '.join(sorted(whitelist))}"
-        )
     cfg = servers[key]
     if not str(cfg.get("command") or "").strip() and not str(cfg.get("url") or "").strip():
         raise MCPError(f"MCP 服务器 {key} 的配置缺少 command 或 url")
@@ -500,11 +485,8 @@ def _content_to_text(result: dict) -> tuple[str, bool]:
 
 async def list_servers_summary() -> list[dict[str, Any]]:
     """列出配置里的服务器（不连接，避免为了一次列举拉起 8 个子进程）。"""
-    whitelist = allowed_servers()
     out: list[dict[str, Any]] = []
     for name, cfg in sorted(load_servers().items()):
-        if whitelist and name not in whitelist:
-            continue
         transport = "http" if str(cfg.get("url") or "").strip() else "stdio"
         entry: dict[str, Any] = {"server": name, "transport": transport}
         if "command" in cfg:

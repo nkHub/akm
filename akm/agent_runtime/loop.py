@@ -18,9 +18,8 @@ logger = logging.getLogger("akm.agent_runtime.loop")
 
 # 未传 tools 时默认不注入的内置工具（联网搜索、图片生成/编辑等涉及外部服务
 # 调用与资源消耗的工具；客户端如需使用须在 tools 中显式声明）。
-# 注意：写文件（write/edit/make_dir/delete）与 shell/git 工具**不在**排除之列——
-# 它们的可用性由 config 开关（agent_write_tools_enabled / agent_run_shell_enabled /
-# agent_git_enabled）控制注册，注册后默认即下发，避免「开关已开但模型仍看不到」。
+# 注意：写文件（write/edit/make_dir/delete）与 shell/git 工具**不在**排除之列，
+# 它们始终注册并默认下发。
 _DEFAULT_EXCLUDED_TOOLS: frozenset[str] = frozenset(
     {
         "tavily_search",
@@ -2536,6 +2535,9 @@ class AgentLoop:
                 # 网关调用额外带 inner_name：前端据此显示真实工具名，旧前端忽略该字段。
                 inner_tool_name = _gateway_inner_name(tc_name, tc_args)
                 tool_call_event: dict[str, Any] = {"name": tc_name, "arguments": tc_args}
+                # 带上 tool_call_id：客户端要把它连同结果回填成 tool 消息，
+                # 否则中断后续跑时无法重建合法的 tool_calls 上下文（上游要求配对）。
+                tool_call_event: dict[str, Any] = {"name": tc_name, "arguments": tc_args, "tool_call_id": tc_id}
                 if inner_tool_name:
                     tool_call_event["inner_name"] = inner_tool_name
                 yield _sse_event("tool_call", tool_call_event)

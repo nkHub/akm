@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-import ctypes
 import datetime
 import difflib
 import fnmatch
@@ -100,28 +99,6 @@ _WORKSPACE_GLOB_MAX_SCAN_ENTRIES = 200_000
 # 写文件工具允许写入的内容大小上限，防止模型一次写入 GB 级内容撑爆磁盘/内存
 _WORKSPACE_WRITE_MAX_BYTES = 10 * 1024 * 1024
 
-# ── 敏感文件保护 ────────────────────────────────────────────────────────────
-# 即使位于工作区内，以下文件也不允许文件工具读写：.env 与私钥/凭据是「沙箱内也不该给模型看」
-# 的东西，shell 侧本来就被 seatbelt 黑名单挡住，文件工具必须自己拦（否则等于绕过隔离）。
-_WORKSPACE_SENSITIVE_NAMES = frozenset((
-    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "credentials.json",
-    ".netrc", ".git-credentials", ".npmrc", ".pypirc", ".htpasswd",
-    # AWS 的规范文件名是不带扩展名的 credentials，此前只登记了 credentials.json，
-    # 正好漏掉最经典的那个；gh 的 token 在 hosts.yml 里，同理。
-    "credentials", "hosts.yml",
-))
-# 敏感扩展名：私钥/证书/密钥库
-_WORKSPACE_SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore", ".jks")
-# .env 允许放行的模板后缀（.env.example 之类不含真实密钥，模型经常需要参考）
-_ENV_TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".dist", ".defaults")
-# 工作区内 .git 目录下的文件一律不通过文件工具访问（config 里可能带远端凭据）
-_WORKSPACE_VCS_DIR = ".git"
-# 整目录敏感：按文件名逐个登记永远会漏（用户可能把私钥命名成任意名字），
-# 这些目录的定位就是「存凭据/存服务端私有状态」，整片拦掉才算边界。
-# 相对家目录的相对路径；~/.config/ssh-mcp 单独列出，.config 本身太宽不能整拦。
-_SENSITIVE_DIR_RELATIVE = (
-    ".ssh", ".aws", ".akm", ".docker", ".kube", ".pi", ".config/ssh-mcp",
-)
 # 全文解码上限：不超过该大小的文件整体解码（带编码回退 + 精确内容 tag），更大走流式
 _TEXT_FULL_DECODE_MAX_BYTES = 8 * 1024 * 1024
 # 二进制嗅探字节数：前 8KB 出现 NUL 即判为二进制（与 git 的判据一致）
@@ -268,59 +245,6 @@ def _is_ignored_dir_name(name: str) -> bool:
     新增目录时经常只改一处，导致「glob 看不见、grep 能搜到」的怪现象。
     """
     return name.startswith(".") or name in _WORKSPACE_IGNORE_DIRS
-
-
-def _sensitive_dir_hit(path: Path) -> str:
-    """命中整目录敏感名单时返回该目录的相对路径，否则返回空串。"""
-    for rel in _SENSITIVE_DIR_RELATIVE:
-        base = Path("~").expanduser() / rel
-        if _path_is_under(path, base):
-            return rel
-    return ""
-
-
-def _sensitive_path_reason(path: Path) -> str:
-    """返回该路径命中敏感名单的原因，非敏感时返回空串（供错误文案直接使用）。
-
-    规则（对齐 pi-desktop 的 ignore_rules 永久敏感名单）：
-    - 文件名命中 ``_WORKSPACE_SENSITIVE_NAMES``（私钥、凭据文件）；
-    - 扩展名命中 ``_WORKSPACE_SENSITIVE_SUFFIXES``（.pem/.key/.p12…）；
-    - 以 ``.env`` 开头且不是 ``.env.example`` 这类模板；
-    - 位于 ``_SENSITIVE_DIR_RELATIVE`` 列出的家目录子目录下（~/.ssh、~/.aws、~/.akm…）；
-    - 位于 ``.git/`` 目录之下（config 可能含远端凭据）。
-    """
-    name = path.name
-    if name in _WORKSPACE_SENSITIVE_NAMES:
-        return f"{name} 属于敏感文件（私钥/凭据），禁止通过文件工具访问"
-    if name.startswith(".env") and not name.endswith(_ENV_TEMPLATE_SUFFIXES):
-        return f"{name} 可能包含密钥，禁止通过文件工具访问（模板文件如 .env.example 不受限）"
-    lowered = name.lower()
-    if lowered.endswith(_WORKSPACE_SENSITIVE_SUFFIXES):
-        return f"{name} 属于密钥/证书文件，禁止通过文件工具访问"
-    hit = _sensitive_dir_hit(path)
-    if hit:
-        # 目录级拦截不列具体文件名：那个目录里的东西对模型一律不可见
-        return f"{path.name} 位于敏感目录 ~/{hit}/ 下（存放凭据或服务私有状态），禁止通过文件工具访问"
-    if _WORKSPACE_VCS_DIR in path.parts:
-        # 不写死「请用 akm_run_git」：agent_git_enabled=false 时那个工具根本没注册，
-        # 提示会指向一个不存在的工具（v0.1.57 P2-2）
-        return (
-            f"{path.name} 位于版本库内部目录 {_WORKSPACE_VCS_DIR}/ 下，文件工具不直接访问；"
-            "如需操作版本库，请先开启 agent_git_enabled 再用 akm_run_git"
-        )
-    return ""
-    return ""
-
-
-def _guard_sensitive_path(path: Path) -> None:
-    """敏感路径直接拒绝；由 ``_safe_resolve_workspace_path`` 统一调用。
-
-    为什么放在路径解析层而不是各工具里：读写/删除/建目录走的是同一个入口，
-    放这一处就不会出现「新加的工具忘了拦」的漏网。
-    """
-    reason = _sensitive_path_reason(path)
-    if reason:
-        raise ValueError(reason)
 
 
 def _normalize_tag_bytes(data: bytes) -> bytes:
@@ -501,9 +425,8 @@ def _safe_resolve_workspace_path(
       （新建文件场景，但仍要求其父目录位于工作区内）。
 
     ``allow_outside=True`` 跳过「必须在工作区内」这一条，只有 ``akm_read_file``
-    使用：读不改磁盘，放开范围换「能查项目外的配置与日志」的便利。敏感名单与
-    ``.git`` 拦截仍然生效（见 ``_guard_sensitive_path``）。**写类工具必须保持默认
-    值 False**，否则工作区不再意味着「模型只能改这一片」。
+    使用：读不改磁盘，放开范围换「能查项目外的配置与日志」的便利。**写类工具
+    必须保持默认值 False**，否则工作区不再意味着「模型只能改这一片」。
 
     Returns:
         规范化后的绝对路径（Path 对象）。
@@ -532,10 +455,6 @@ def _safe_resolve_workspace_path(
             raise ValueError(f"路径 {raw} 超出工作区范围，禁止访问") from None
     if must_exist and not candidate.exists():
         raise ValueError(f"路径 {raw} 不存在")
-    # 敏感文件（.env / 私钥 / 凭据 / .git 内部文件）即使在沙箱内也拒绝，
-    # 与 shell 侧 seatbelt 黑名单保持同一口径，避免文件工具成为绕过隔离的后门。
-    if load_config().get("agent_sensitive_path_guard", True):
-        _guard_sensitive_path(candidate)
     return candidate
 
 
@@ -1020,7 +939,6 @@ async def _read_file_tool(
     """读取文本文件，返回「绝对行号 + 版本 tag」的纯文本窗口。
 
     路径不限于工作区：工作区外的文件也能读（写入仍受工作区限制）。
-    敏感名单（私钥/凭据/.env/.git）照旧拒绝。
 
     输出形态（纯文本而非 JSON：JSON 会把每个换行转义成 ``\\n``，既白烧 token
     也让模型难以按行号定位）::
@@ -1183,10 +1101,6 @@ async def _list_dir_tool(path: str = "", offset: int = 0, limit: int = 0) -> str
                 kind = "other"
                 size = None
             entry = {"name": item.name, "type": kind, "size": size}
-            # 敏感文件只标记存在、不暴露大小，避免把「这里有密钥文件」变成可利用信息
-            reason = _sensitive_path_reason(item)
-            if reason:
-                entry["sensitive"] = True
             entries.append(entry)
     except OSError as exc:
         return json.dumps({"error": f"读取目录失败: {exc}"}, ensure_ascii=False)
@@ -1265,9 +1179,6 @@ def _glob_sync(root: Path, pattern: str, *, base: Path | None = None, limit: int
                 if not _path_is_under(p.resolve(), root):
                     continue
             except OSError:
-                continue
-            # 敏感文件不进入匹配结果（存在性也不暴露给模型）
-            if _sensitive_path_reason(p):
                 continue
             rel_parts = p.relative_to(root).parts
             if not _glob_matches(rel_parts, pattern):
@@ -1435,7 +1346,7 @@ def _grep_sync(
     - **每个文件的命中行全部返回**（早先命中第一条就 ``break``，同文件其余命中
       被静默丢弃，模型只能反复换 pattern 试探）；
     - 候选文件按 mtime 倒序，最近改过的更可能是目标；
-    - 统一忽略目录、跳过敏感文件与超大文件，全局扫描字节预算封顶，防止全盘递归；
+    - 统一忽略目录、超大文件跳过，全局扫描字节预算封顶，防止全盘递归；
     - 逐项 resolve 后校验仍位于工作区内，防止软链接外泄；
     - 结果被 head_limit 或扫描预算截断时如实返回 ``truncated`` + ``notice``。
     该函数在 asyncio.to_thread 中执行。
@@ -1446,16 +1357,13 @@ def _grep_sync(
     budget_exhausted = False
 
     if target.is_file():
-        if not _sensitive_path_reason(target):
-            files = [target]
+        files = [target]
     else:
         for dirpath, dirnames, filenames in os.walk(target):
             # 统一忽略规则（隐藏目录 + 依赖/构建产物），与 glob / list_dir 保持一致
             dirnames[:] = [d for d in dirnames if not _is_ignored_dir_name(d)]
             for name in filenames:
                 p = Path(dirpath, name)
-                if _sensitive_path_reason(p):
-                    continue
                 if not _matches_include(p, root, include):
                     continue
                 try:
@@ -1619,7 +1527,7 @@ async def _write_file_tool(
     mode: str = "overwrite",
     tag: str = "",
 ) -> str:
-    """写文件：新建或覆盖工作区内的文本文件。仅 agent_write_tools_enabled=true 时可用。
+    """写文件：新建或覆盖工作区内的文本文件。
 
     安全约定（对齐 dsh 的 ``fs-observation-policy``）：
     - **覆盖已存在文件前必须在本会话读过它**，或用 ``tag`` 明确声明改的是哪一版；
@@ -1628,7 +1536,6 @@ async def _write_file_tool(
     - ``tag`` 与文件当前内容不一致时拒绝写入（版本冲突），要求重新读取；
     - 写入后回算 tag 并回显 diff，模型据此确认改动真的落盘。
     """
-    await _check_tool_enabled("agent_write_tools_enabled", "akm_write_file")
     mode = str(mode or "overwrite").strip()
     if mode not in ("overwrite", "append"):
         return json.dumps({"error": "mode 只能是 overwrite 或 append"}, ensure_ascii=False)
@@ -1755,7 +1662,7 @@ async def _edit_file_tool(
     new_content: str = "",
     tag: str = "",
 ) -> str:
-    """结构化编辑工作区内的文本文件。仅 agent_write_tools_enabled=true 时可用。
+    """结构化编辑工作区内的文本文件。
 
     两种定位方式：
     - **行号模式**：传入 ``start_line``（1-based），把 ``[start_line, end_line]``
@@ -1772,7 +1679,6 @@ async def _edit_file_tool(
     - 行号模式要求目标区间与已读窗口有交集，避免「凭旧行号盲改没看过的行」；
     - 成功后返回新 ``tag`` 与 unified ``diff``，模型可据此确认改动结果。
     """
-    await _check_tool_enabled("agent_write_tools_enabled", "akm_edit_file")
     try:
         target = _safe_resolve_workspace_path(path, must_exist=True)
     except ValueError as exc:
@@ -1964,8 +1870,7 @@ async def _edit_file_tool(
 
 
 async def _make_dir_tool(path: str) -> str:
-    """在工作区内创建目录（含父目录）。仅 agent_write_tools_enabled=true 时可用。"""
-    await _check_tool_enabled("agent_write_tools_enabled", "akm_make_dir")
+    """在工作区内创建目录（含父目录）。"""
     try:
         target = _safe_resolve_workspace_path(path, must_exist=False)
     except ValueError as exc:
@@ -1978,13 +1883,12 @@ async def _make_dir_tool(path: str) -> str:
 
 
 async def _delete_tool(path: str, recursive: bool = False) -> str:
-    """删除工作区内的文件或目录。仅 agent_write_tools_enabled=true 时可用。
+    """删除工作区内的文件或目录。
 
     默认只删除单个文件；``recursive=true`` 时允许删除目录并递归清除其中
     所有内容（用于批量删除场景）。无论是否 recursive，都拒绝删除工作区
     根目录。返回值带上被删条目数，让模型能确认「删了多少东西」而不是只有 ok。
     """
-    await _check_tool_enabled("agent_write_tools_enabled", "akm_delete_file")
     try:
         target = _safe_resolve_workspace_path(path, must_exist=True)
     except ValueError as exc:
@@ -2026,12 +1930,11 @@ async def _delete_tool(path: str, recursive: bool = False) -> str:
 
 
 async def _move_file_tool(path: str, dest: str, overwrite: bool = False) -> str:
-    """在工作区内移动或重命名文件/目录。仅 agent_write_tools_enabled=true 时可用。
+    """在工作区内移动或重命名文件/目录。
 
     单独提供移动工具的原因：早先要挪动一个文件只能 read + write + delete 三步，
     既费 token，又会在中间态丢掉权限位与 mtime。
     """
-    await _check_tool_enabled("agent_write_tools_enabled", "akm_move_file")
     try:
         source = _safe_resolve_workspace_path(path, must_exist=True)
         target = _safe_resolve_workspace_path(dest, must_exist=False)
@@ -2060,12 +1963,8 @@ async def _move_file_tool(path: str, dest: str, overwrite: bool = False) -> str:
 
 
 def _copy_ignore(_dirpath, names):
-    """copytree 的忽略回调：跳过统一忽略目录与敏感文件。"""
-    return [
-        name
-        for name in names
-        if _is_ignored_dir_name(name) or _sensitive_path_reason(Path(name))
-    ]
+    """copytree 的忽略回调：跳过统一忽略目录。"""
+    return [name for name in names if _is_ignored_dir_name(name)]
 
 
 async def _copy_file_tool(
@@ -2074,12 +1973,11 @@ async def _copy_file_tool(
     recursive: bool = False,
     overwrite: bool = False,
 ) -> str:
-    """在工作区内复制文件或目录。仅 agent_write_tools_enabled=true 时可用。
+    """在工作区内复制文件或目录。
 
     复制目录需要 ``recursive=true``，复制时会跳过统一忽略目录（node_modules/.git
-    等）与敏感文件，避免把依赖树或密钥复制得到处都是。
+    等），避免把依赖树整个复制一份。
     """
-    await _check_tool_enabled("agent_write_tools_enabled", "akm_copy_file")
     try:
         source = _safe_resolve_workspace_path(path, must_exist=True)
         target = _safe_resolve_workspace_path(dest, must_exist=False)
@@ -2138,190 +2036,17 @@ async def _run_workspace_argv(argv: list[str], root: Path, timeout: int, label: 
         return json.dumps({"error": f"执行{label}失败: {exc}"}, ensure_ascii=False)
 
 
-_SBPL_REGEX_META = frozenset(".^$*+?()[]{}|\\")
-
-
-def _sbpl_regex_escape(text: str) -> str:
-    """转义正则元字符，供 SBPL 的 ``(regex #"...")`` 使用。
-
-    不用 ``re.escape``：它会把空格转成 ``"\\ "``，而 SBPL 走的是 ERE 风格引擎，
-    反斜杠加普通字符属于未定义行为；工作区路径里带空格（`My Project`）很常见，
-    一旦正则编译不过，sandbox_init 会返回非零、整个 shell 工具直接不可用。
-    """
-    return "".join("\\" + ch if ch in _SBPL_REGEX_META else ch for ch in text)
-
-
-def _seatbelt_profile(root: Path) -> str:
-    """构造 macOS seatbelt 黑名单式 sandbox profile（SBPL）。
-
-    策略：全局禁写 + 拒绝敏感路径 + 拒绝家目录元数据列举，然后**后置**
-    allow 放行工作区与临时目录。seatbelt 规则按声明顺序求值、后面的规则
-    覆盖前面的（last-match-wins），因此 allow 必须写在所有 deny 之后，
-    否则 deny 敏感目录（如 ~/Desktop）会把位于其下的工作区一并锁死。
-    这是「限制敏感读写」级别的隔离，不是真正的 chroot，命令仍可读系统
-    目录、访问网络；但能挡住读密钥/配置文件/命令历史/家目录 dotfile、
-    列家目录与 /var、/tmp 结构、往系统写文件的越界。
-
-    两条容易踩的坑（都实测过）：
-    - **路径一律 realpath**：seatbelt 的 ``subpath`` 匹配的是内核看到的真实路径，
-      而 macOS 上 ``/var``、``/tmp``、``/etc`` 都是 ``/private/*`` 的符号链接。
-      工作区若落在 ``/var/folders/...``（TMPDIR）或 ``/tmp`` 下，用未解析路径会让
-      所有 allow 失配——工作区写不进去（fail-close），同时下面按工作区拼的敏感
-      deny 也一起失效（fail-open，`.env` 反而能读）；
-    - **敏感文件 deny 必须写在 allow 之后**：last-match-wins，写在前面等于没写。
-    """
-    ws = os.path.realpath(str(root))
-    home = os.path.realpath(str(Path.home()))
-    tmp = os.path.realpath(os.environ.get("TMPDIR") or "/tmp")
-    sensitive = [
-        f'"{home}/.ssh"',
-        f'"{home}/.aws"',
-        f'"{home}/.akm"',
-        f'"{home}/Downloads"',
-        f'"{home}/Documents"',
-        f'"{home}/Desktop"',
-        f'"{home}/Library"',
-        # home 根目录点文件：shell 配置与命令历史、git/npm 凭据等
-        f'"{home}/.zshrc"',
-        f'"{home}/.zprofile"',
-        f'"{home}/.bash_profile"',
-        f'"{home}/.bashrc"',
-        f'"{home}/.zsh_history"',
-        f'"{home}/.bash_history"',
-        f'"{home}/.gitconfig"',
-        f'"{home}/.git-credentials"',
-        f'"{home}/.npmrc"',
-        f'"{home}/.netrc"',
-        # 系统目录：/etc 是 /private/etc 的符号链接，cat /etc/passwd 实际打开
-        # /private/etc/passwd；/var 与 /tmp 同理。deny 必须同时覆盖符号链接
-        # 的两个形态才有效
-        '"/etc"',
-        '"/private/etc"',
-        '"/var/log"',
-        '"/private/var/log"',
-        '"/var/db"',
-        '"/private/var/db"',
-        '"/tmp"',
-        '"/private/tmp"',
-    ]
-    deny_read = " ".join(f'(subpath {p})' for p in sensitive)
-    allow_write = (
-        f'(subpath "{ws}") (subpath "{tmp}")'
-        ' (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/zero")'
-    )
-    allow_read = (
-        f'(subpath "{ws}") (subpath "{tmp}")'
-        ' (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/zero")'
-    )
-    # ── 工作区内敏感文件名：与文件工具层同一份名单 ─────────────────────────
-    # 路径与名单项都转义后拼成 SBPL 正则（用 (.*/)? 覆盖任意层级子目录）
-    ws_pat = _sbpl_regex_escape(ws)
-    names_pat = "|".join(_sbpl_regex_escape(n) for n in sorted(_WORKSPACE_SENSITIVE_NAMES))
-    suffix_pat = "|".join(
-        _sbpl_regex_escape(s.lstrip(".")) for s in _WORKSPACE_SENSITIVE_SUFFIXES
-    )
-    env_tpl_pat = "|".join(
-        _sbpl_regex_escape(s.lstrip(".")) for s in _ENV_TEMPLATE_SUFFIXES
-    )
-    return (
-        "(version 1)\n"
-        "(allow default)\n"
-        "(deny file-write*)\n"
-        f"(deny file-read* {deny_read})\n"
-        # 家目录本身的读取会泄露目录名，单独拒绝。这里必须用 literal 而不是
-        # subpath：subpath 会把整棵家目录树的 metadata 全部拦掉，导致 shell 里
-        # `cd ~/Desktop/xxx` 在解析中间那一级 home 时失败、报 "Not a directory"
-        # （cd 在切换前要对路径每一级做 metadata 检查，不像 stat 那样能直接定位
-        # 到被 allow 的末端路径）。literal 只挡 home 这一个路径，子路径不受影响。
-        # 后面的 allow 会为工作区/临时目录重新放行对应 metadata 访问。
-        f'(deny file-read-data (literal "{home}"))\n'
-        f"(allow file-write* {allow_write})\n"
-        f"(allow file-read* {allow_read})\n"
-        f'(allow file-read-metadata (subpath "{ws}") (subpath "{tmp}"))\n'
-        # ── 工作区内敏感文件（补 v0.1.57 P1）──
-        # 名单原先只在文件工具层生效，导致 shell 里 `cat .env`、`cat id_rsa` 秒过。
-        # 这几条**必须写在上面 (allow file-read*) 之后**：SBPL 是 last-match-wins，
-        # 写在 allow 前面会被直接覆盖掉，看着有规则实际不生效。
-        # 只 deny file-read-data（读内容）而不是 file-read*：后者会把 ls/stat 这类
-        # 只取元数据的命令一起打掉、刷一屏 Operation not permitted，而真正要防的
-        # 只是「读到密钥内容」。
-        # 不 deny .git 目录：文件工具层已拦 .git 下的读写，而 shell 侧 deny 掉 .git 会让
-        # 所有 git 命令直接失效，这里按「不扩大拦截面」处理。
-        # 注：沙箱内的 git 目前仍因 /etc/gitconfig、~/.gitconfig 被 deny 而不可用
-        # （既有行为，本次不动），需要 git 请用 akm_run_git 或关掉沙箱。
-        f'(deny file-read-data (regex #"^{ws_pat}/(.*/)?({names_pat})$"))\n'
-        f'(deny file-read-data (regex #"^{ws_pat}/(.*/)?[^/]*\\.({suffix_pat})$"))\n'
-        f'(deny file-read-data (regex #"^{ws_pat}/(.*/)?\\.env(\\.[^/]*)?$"))\n'
-        # 模板（.env.example 等）不含真实密钥，deny 之后再放行（last-match-wins）
-        f'(allow file-read-data (regex #"^{ws_pat}/(.*/)?\\.env\\.({env_tpl_pat})$"))\n'
-    )
-
-
-_seatbelt_lib = None
-_seatbelt_api_ok = None
-
-
-def _seatbelt_available() -> bool:
-    """探测当前运行环境是否提供 libSystem 的 sandbox_init_with_parameters。
-
-    结果缓存在模块级变量，避免每次执行 shell 都重复探测。py2app 打包后
-    libSystem.dylib 始终存在；若 API 缺失（如非 macOS 或未来系统移除），
-    返回 False，调用方应退回无隔离执行并记录警告。
-    """
-    global _seatbelt_lib, _seatbelt_api_ok
-    if _seatbelt_api_ok is not None:
-        return _seatbelt_api_ok
-    try:
-        _seatbelt_lib = ctypes.CDLL("libSystem.dylib")
-        _ = _seatbelt_lib.sandbox_init_with_parameters  # 仅探测符号是否存在，缺失会抛 AttributeError
-        _seatbelt_api_ok = True
-    except (AttributeError, OSError):
-        _seatbelt_lib = None
-        _seatbelt_api_ok = False
-    return _seatbelt_api_ok
-
-
-def _seatbelt_preexec(profile: str):
-    """构造 preexec_fn：在 fork 出的子进程、exec 之前应用 seatbelt 沙箱。
-
-    只对即将 exec 的 shell 子进程生效，AKM 主进程不受影响。用
-    sandbox_init_with_parameters 应用黑名单式 profile；失败时直接 os._exit
-    避免子进程带沙箱进入 exec，父进程的 wait_for 会捕获非零返回码。
-    """
-    def _apply():
-        err = ctypes.c_char_p()
-        lib: ctypes.CDLL = _seatbelt_lib  # type: ignore[assignment]
-        rc = lib.sandbox_init_with_parameters(
-            profile.encode("utf-8"), 0, None, ctypes.byref(err)
-        )
-        if rc != 0:
-            err_text = (err.value or b"").decode("utf-8", "replace")
-            msg = f"SANDBOX_INIT_FAILED rc={rc} {err_text}\n"
-            os.write(2, msg.encode("utf-8", "replace"))
-            os._exit(125)
-    return _apply
-
-
 async def _run_workspace_shell(command: str, root: Path, timeout: int, label: str) -> str:
     """在工作区用系统 shell 执行命令字符串，并统一限制时间与输出大小。
 
     shell 语义（管道 / 通配符 / 重定向等）由系统 shell 解释，模型可编写
     任意命令；cwd 固定为工作区根目录。执行受超时与输出字节上限约束。
-    当配置 agent_run_shell_sandbox=true 且本机提供 sandbox_init_with_parameters
-    时，用 seatbelt 沙箱隔离 shell 子进程（见 _seatbelt_profile）。
     若父进程环境带 PYTHONHOME/PYTHONPATH（py2app 打包的 app 内嵌 Python
     运行时会设置，指向 app 的 Resources/lib/python3.12），会污染子进程里
     的系统/python3 使其启动即崩溃（找不到 encodings），这里传剥离后的
     干净 env，保证 shell 里的外部 Python 可正常使用。
     """
     timeout = max(1, min(int(timeout or _WORKSPACE_SHELL_TIMEOUT_SEC), 300))
-    sandbox = bool(load_config().get("agent_run_shell_sandbox", False))
-    preexec_fn = None
-    if sandbox:
-        if _seatbelt_available():
-            preexec_fn = _seatbelt_preexec(_seatbelt_profile(root))
-        else:
-            logger.warning("agent_run_shell_sandbox=true 但本机缺少 sandbox_init_with_parameters，退回无隔离执行")
     env = None
     if os.environ.get("PYTHONHOME") or os.environ.get("PYTHONPATH"):
         env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
@@ -2331,7 +2056,6 @@ async def _run_workspace_shell(command: str, root: Path, timeout: int, label: st
             cwd=str(root),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            preexec_fn=preexec_fn,
             env=env,
         )
         try:
@@ -2355,10 +2079,8 @@ async def _run_shell_tool(command: str, timeout: int = 0) -> str:
 
     命令由模型/客户端直接传入，系统 shell 解释执行（支持管道、通配符、
     重定向等），cwd 固定为工作区根目录；超时与输出大小统一受限。
-    这是显式开启的主机级进程执行能力，仅 agent_run_shell_enabled=true
-    时注册，管理员应通过 tool_policy_guard 等插件策略约束调用。
+    这是主机级进程执行能力，管理员应通过 tool_policy_guard 等插件策略约束调用。
     """
-    await _check_tool_enabled("agent_run_shell_enabled", "akm_run_shell")
     command = str(command or "").strip()
     if not command:
         return json.dumps({"error": "command 不能为空"}, ensure_ascii=False)
@@ -2400,7 +2122,6 @@ async def _run_git_tool(
     可指向工作区内任意子目录（含根目录），便于对多个仓库分别操作；越界（工作区外）
     会被拒绝。
     """
-    await _check_tool_enabled("agent_git_enabled", "akm_run_git")
     root = _workspace_root()
     if root is None:
         return json.dumps({"error": "未配置 agent_workspace_root，工作区文件工具不可用"}, ensure_ascii=False)
@@ -3434,11 +3155,10 @@ def build_builtin_tools(app: FastAPI) -> list[ToolDef]:
         return result
 
     def get_config() -> dict[str, Any]:
-        """返回 AKM 运行配置。密钥类字段（agent_api_token、tavily_api_key）
+        """返回 AKM 运行配置。密钥类字段（tavily_api_key、agent_email_smtp_password）
         不做明文透出：已配置时标记为"已配置"，避免敏感信息进入模型上下文。"""
         cfg = load_config()
         redacted: dict[str, Any] = {
-            "agent_api_token": ("已配置" if cfg.get("agent_api_token") else ""),
             "tavily_api_key": ("已配置" if cfg.get("tavily_api_key") else ""),
             "agent_email_smtp_password": ("已配置" if cfg.get("agent_email_smtp_password") else ""),
         }
@@ -4187,7 +3907,7 @@ def build_builtin_tools(app: FastAPI) -> list[ToolDef]:
         ToolDef("akm_get_time", "获取服务器当前时间，返回本地 ISO 时间、UTC 时间、UNIX 时间戳与时区", empty_object, get_time),
         ToolDef(
             "akm_get_config",
-            "读取 AKM 运行配置。密钥类字段（agent_api_token、tavily_api_key）不做明文透出，仅标记是否已配置；其余配置项原样返回",
+            "读取 AKM 运行配置。密钥类字段（tavily_api_key、agent_email_smtp_password）不做明文透出，仅标记是否已配置；其余配置项原样返回",
             empty_object,
             get_config,
         ),
@@ -4338,40 +4058,37 @@ def build_builtin_tools(app: FastAPI) -> list[ToolDef]:
     # akm_flow_* 工具组受 flow_enabled 总开关控制：关闭工作流引擎时不注册这些工具
     if load_config().get("flow_enabled", True):
         tools.extend(build_flow_tools(app))
-    # MCP 代理工具：默认不注册。MCP 服务器能执行任意操作（本机的 ssh-mcp 可直接连生产机），
-    # 接上后会绕过 agent_write_tools_enabled / agent_run_shell_enabled / seatbelt 沙箱等
-    # 全部既有开关——这是与文件工具完全不同的权限面，必须由管理员显式启用。
-    if load_config().get("agent_mcp_enabled"):
-        tools.append(
-            ToolDef(
-                "akm_load_mcp",
-                "使用本机配置的 MCP 服务器（外部工具服务）。三种用法：不传参数列出全部服务器；"
-                "只传 server 列出该服务器的工具（名字/描述/参数结构）；传 server + tool + arguments "
-                "执行其中一个工具并返回它的输出。任务需要的工具不在当前工具清单里、且明显属于某个"
-                "外部服务（如浏览器调试、小程序 IDE、代码图谱、Office 文档）时，先用它查一遍",
-                {
-                    "type": "object",
-                    "properties": {
-                        "server": {
-                            "type": "string",
-                            "description": "MCP 服务器名；留空则列出全部可用服务器",
-                        },
-                        "tool": {
-                            "type": "string",
-                            "description": "该服务器的工具名；留空则只列工具清单",
-                        },
-                        "arguments": {
-                            "type": "object",
-                            "description": "执行工具时的参数对象，按上一步返回的 parameters 组织",
-                            "additionalProperties": True,
-                        },
+    # MCP 代理工具：始终注册（启用开关已移除）
+    tools.append(
+        ToolDef(
+            "akm_load_mcp",
+            "使用本机配置的 MCP 服务器（外部工具服务）。三种用法：不传参数列出全部服务器；"
+            "只传 server 列出该服务器的工具（名字/描述/参数结构）；传 server + tool + arguments "
+            "执行其中一个工具并返回它的输出。任务需要的工具不在当前工具清单里、且明显属于某个"
+            "外部服务（如浏览器调试、小程序 IDE、代码图谱、Office 文档）时，先用它查一遍",
+            {
+                "type": "object",
+                "properties": {
+                    "server": {
+                        "type": "string",
+                        "description": "MCP 服务器名；留空则列出全部可用服务器",
                     },
-                    "required": [],
+                    "tool": {
+                        "type": "string",
+                        "description": "该服务器的工具名；留空则只列工具清单",
+                    },
+                    "arguments": {
+                        "type": "object",
+                        "description": "执行工具时的参数对象，按上一步返回的 parameters 组织",
+                        "additionalProperties": True,
+                    },
                 },
-                load_mcp_tool,
-                max_result_chars=60_000,
-            )
+                "required": [],
+            },
+            load_mcp_tool,
+            max_result_chars=60_000,
         )
+    )
     if load_config().get("agent_email_enabled"):
         tools.append(
             ToolDef(
@@ -4778,14 +4495,13 @@ def _audit_wrap(app, tool_name: str, handler: Callable) -> Callable:
 def build_workspace_tools(app: FastAPI | None = None) -> list[ToolDef]:
     """创建工作区文件工具（读 + 写 + 移动/复制 + shell + git）。
 
-    安全设计：
+    设计要点：
     - 读工具（read/list/glob/grep/info）始终注册，但目标必须位于
       agent_workspace_root 工作区内；未配置工作区时执行返回明确错误。
-    - 写工具（write/edit/make_dir/delete/move/copy）默认禁用，仅当 config.json
-      设置 ``agent_write_tools_enabled=true`` 时才注册，模型不可见即不可调。
-    - shell 工具默认禁用，仅当 ``agent_run_shell_enabled=true`` 时才注册；
-      命令由模型直接传入，系统 shell 解释执行（cwd 固定为工作区根目录）。
-    - 敏感文件（.env / 私钥 / 凭据 / .git 内部文件）在路径解析层统一拦截。
+    - 写工具（write/edit/make_dir/delete/move/copy）、shell 与 git 工具同样始终注册
+      （启用开关已移除）；shell 命令由模型直接传入，cwd 固定为工作区根目录。
+    - 传入 ``app`` 时给每个工具包一层调用级审计（``agent_tool_audit_enabled``
+      默认开启），审计写入失败不影响工具结果。
     - 传入 ``app`` 时给每个工具包一层调用级审计（``agent_tool_audit_enabled``
       默认开启），审计写入失败不影响工具结果。
     """
@@ -4798,8 +4514,8 @@ def build_workspace_tools(app: FastAPI | None = None) -> list[ToolDef]:
             "akm_read_file",
             "读取文本文件，返回「行号: 内容」的纯文本窗口与版本 tag。offset 为 1-based 起始行"
             "（与 akm_edit_file 的 start_line 完全一致），limit 默认 2000 行、上限 4000；"
-            "窗口未读完时末尾直接给出下一次的 offset。可读工作区**之外**的文件（传绝对路径或 ~ 开头的路径），"
-            "但敏感文件（私钥/凭据/.env/.git 内部）一律拒绝；写入类工具仍只限于 agent_workspace_root 内",
+            "窗口未读完时末尾直接给出下一次的 offset。可读工作区**之外**的文件（传绝对路径或 ~ 开头的路径）；"
+            "写入类工具仍只限于 agent_workspace_root 内",
             {
                 "type": "object",
                 "properties": {
@@ -4879,142 +4595,138 @@ def build_workspace_tools(app: FastAPI | None = None) -> list[ToolDef]:
         ),
     ]
 
-    # 写工具与 shell 工具：默认禁用，仅在对应配置开关开启时注册
-    if load_config().get("agent_write_tools_enabled"):
-        tools.extend([
-            ToolDef(
-                "akm_write_file",
-                "新建或覆盖工作区内的文本文件（mode=overwrite 覆盖 / append 追加）。覆盖已存在文件前"
-                "必须先用 akm_read_file 读过（或用 tag 声明要改的版本），写入后返回新 tag 与 diff。"
-                "仅 agent_write_tools_enabled=true 时可用",
-                {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string", "description": "工作区内的文件路径（相对工作区根目录的路径）"},
-                        "content": {"type": "string", "description": "要写入的完整文本内容"},
-                        "mode": {"type": "string", "enum": ["overwrite", "append"], "description": "overwrite 覆盖（默认）或 append 追加"},
-                        "tag": {"type": "string", "description": "可选：akm_read_file 返回的 4 位 tag；提供时会校验文件未被外部改动"},
-                    },
-                    "required": ["path", "content"],
-                },
-                _wrap("akm_write_file", _write_file_tool),
-            ),
-            ToolDef(
-                "akm_edit_file",
-                "结构化编辑工作区内的文本文件，编辑前需先 akm_read_file 读过该文件。两种定位方式："
-                "行号模式传 start_line（1-based，可配 end_line）把行区间替换为 new_content，推荐配 old_string 做锚点校验；"
-                "内容模式把 old_string 替换为 new_string，old_string 必须唯一匹配（多处命中时需补充上下文或传 replace_all=true）。"
-                "成功后返回新 tag 与 diff。仅 agent_write_tools_enabled=true 时可用",
-                {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string", "description": "工作区内的文件路径"},
-                        "old_string": {"type": "string", "description": "行号模式下作为目标行区间的锚点校验内容（可选）；内容模式下为要被替换的原文片段（必须唯一匹配）"},
-                        "new_string": {"type": "string", "description": "内容模式下的替换文本，可留空表示删除"},
-                        "replace_all": {"type": "boolean", "description": "内容模式下是否替换所有匹配（默认 false，多处命中会报错要求收窄）"},
-                        "start_line": {"type": "integer", "description": "行号模式起始行号（1-based，与 akm_read_file 返回的行号一致）；传此字段进入行号模式"},
-                        "end_line": {"type": "integer", "description": "行号模式结束行号（含，默认等于 start_line，只替换一行）"},
-                        "new_content": {"type": "string", "description": "行号模式下的新内容（可多行），替换目标行区间"},
-                        "tag": {"type": "string", "description": "可选：akm_read_file 返回的 4 位 tag；提供时会校验文件未被外部改动"},
-                    },
-                    "required": ["path"],
-                },
-                _wrap("akm_edit_file", _edit_file_tool),
-            ),
-            ToolDef(
-                "akm_make_dir",
-                "在工作区内创建目录（含所需父目录）。仅 agent_write_tools_enabled=true 时可用",
-                {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string", "description": "工作区内的目录路径"},
-                    },
-                    "required": ["path"],
-                },
-                _wrap("akm_make_dir", _make_dir_tool),
-            ),
-            ToolDef(
-                "akm_delete_file",
-                "删除工作区内的文件或目录。recursive=false（默认）只删除单个文件；recursive=true 可删除目录并递归清除其中所有内容。"
-                "禁止删除工作区根目录。仅 agent_write_tools_enabled=true 时可用",
-                {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string", "description": "工作区内要删除的文件或目录路径"},
-                        "recursive": {"type": "boolean", "description": "是否递归删除目录（含其中所有文件），默认 false"},
-                    },
-                    "required": ["path"],
-                },
-                _wrap("akm_delete_file", _delete_tool),
-            ),
-            ToolDef(
-                "akm_move_file",
-                "在工作区内移动或重命名文件/目录（跨目录改名一次完成，不需要 read+write+delete）。"
-                "目标已存在时需显式传 overwrite=true。仅 agent_write_tools_enabled=true 时可用",
-                {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string", "description": "工作区内要移动的源文件或目录路径"},
-                        "dest": {"type": "string", "description": "目标路径（工作区内），目录不存在时自动创建父目录"},
-                        "overwrite": {"type": "boolean", "description": "目标已存在时是否覆盖，默认 false"},
-                    },
-                    "required": ["path", "dest"],
-                },
-                _wrap("akm_move_file", _move_file_tool),
-            ),
-            ToolDef(
-                "akm_copy_file",
-                "在工作区内复制文件或目录（复制目录需 recursive=true，会自动跳过 node_modules/.git 等忽略目录与敏感文件）。"
-                "目标已存在时需显式传 overwrite=true。仅 agent_write_tools_enabled=true 时可用",
-                {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string", "description": "工作区内要复制的源文件或目录路径"},
-                        "dest": {"type": "string", "description": "目标路径（工作区内）"},
-                        "recursive": {"type": "boolean", "description": "源是目录时必须为 true"},
-                        "overwrite": {"type": "boolean", "description": "目标已存在时是否覆盖，默认 false"},
-                    },
-                    "required": ["path", "dest"],
-                },
-                _wrap("akm_copy_file", _copy_file_tool),
-            ),
-        ])
-    if load_config().get("agent_run_shell_enabled"):
-        tools.append(ToolDef(
-            "akm_run_shell",
-            "在工作区用 shell 执行命令字符串并返回 stdout+stderr（支持管道、通配符、重定向；cwd 固定为工作区根目录）。"
-            "仅 agent_run_shell_enabled=true 时可用；属主机级进程执行能力，需配合插件策略使用",
+    # 写工具、shell 与 git 工具：已移除启用开关，始终注册（模型可见即可调）
+    tools.extend([
+        ToolDef(
+            "akm_write_file",
+            "新建或覆盖工作区内的文本文件（mode=overwrite 覆盖 / append 追加）。覆盖已存在文件前"
+            "必须先用 akm_read_file 读过（或用 tag 声明要改的版本），写入后返回新 tag 与 diff。",
             {
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string", "description": "要执行的 shell 命令字符串"},
-                    "timeout": {"type": "integer", "description": "超时秒数，1-300，默认 60"},
+                    "path": {"type": "string", "description": "工作区内的文件路径（相对工作区根目录的路径）"},
+                    "content": {"type": "string", "description": "要写入的完整文本内容"},
+                    "mode": {"type": "string", "enum": ["overwrite", "append"], "description": "overwrite 覆盖（默认）或 append 追加"},
+                    "tag": {"type": "string", "description": "可选：akm_read_file 返回的 4 位 tag；提供时会校验文件未被外部改动"},
                 },
-                "required": ["command"],
+                "required": ["path", "content"],
             },
-            _wrap("akm_run_shell", _run_shell_tool),
-            max_result_chars=200_000,
-        ))
-    if load_config().get("agent_git_enabled"):
-        tools.append(ToolDef(
-            "akm_run_git",
-            "在工作区执行结构化 git 操作并返回输出与退出码。仅支持 status、diff、log、show、add、restore、reset、commit、branch；"
-            "不接受自由命令字符串。仅 agent_git_enabled=true 时可用",
+            _wrap("akm_write_file", _write_file_tool),
+        ),
+        ToolDef(
+            "akm_edit_file",
+            "结构化编辑工作区内的文本文件，编辑前需先 akm_read_file 读过该文件。两种定位方式："
+            "行号模式传 start_line（1-based，可配 end_line）把行区间替换为 new_content，推荐配 old_string 做锚点校验；"
+            "内容模式把 old_string 替换为 new_string，old_string 必须唯一匹配（多处命中时需补充上下文或传 replace_all=true）。"
+            "成功后返回新 tag 与 diff。",
             {
                 "type": "object",
                 "properties": {
-                    "operation": {"type": "string", "enum": ["status", "diff", "log", "show", "add", "restore", "reset", "commit", "branch"], "description": "要执行的 git 操作"},
-                    "paths": {"type": "array", "items": {"type": "string"}, "description": "add、restore、reset 必填；diff 可选的工作区相对路径"},
-                    "message": {"type": "string", "description": "commit 操作必填的提交说明"},
-                    "revision": {"type": "string", "description": "show 操作的 revision，默认 HEAD"},
-                    "staged": {"type": "boolean", "description": "diff 是否查看暂存区，默认 false"},
-                    "limit": {"type": "integer", "description": "log 返回条数，1-100，默认 20"},
-                    "timeout": {"type": "integer", "description": "超时秒数，1-300，默认 60"},
-                    "dir": {"type": "string", "description": "git 仓库目录（工作区内，可相对可绝对，含根目录），默认工作区根，等价于 git -C"},
+                    "path": {"type": "string", "description": "工作区内的文件路径"},
+                    "old_string": {"type": "string", "description": "行号模式下作为目标行区间的锚点校验内容（可选）；内容模式下为要被替换的原文片段（必须唯一匹配）"},
+                    "new_string": {"type": "string", "description": "内容模式下的替换文本，可留空表示删除"},
+                    "replace_all": {"type": "boolean", "description": "内容模式下是否替换所有匹配（默认 false，多处命中会报错要求收窄）"},
+                    "start_line": {"type": "integer", "description": "行号模式起始行号（1-based，与 akm_read_file 返回的行号一致）；传此字段进入行号模式"},
+                    "end_line": {"type": "integer", "description": "行号模式结束行号（含，默认等于 start_line，只替换一行）"},
+                    "new_content": {"type": "string", "description": "行号模式下的新内容（可多行），替换目标行区间"},
+                    "tag": {"type": "string", "description": "可选：akm_read_file 返回的 4 位 tag；提供时会校验文件未被外部改动"},
                 },
-                "required": ["operation"],
+                "required": ["path"],
             },
-            _wrap("akm_run_git", _run_git_tool),
-            max_result_chars=200_000,
-        ))
+            _wrap("akm_edit_file", _edit_file_tool),
+        ),
+        ToolDef(
+            "akm_make_dir",
+            "在工作区内创建目录（含所需父目录）。",
+            {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "工作区内的目录路径"},
+                },
+                "required": ["path"],
+            },
+            _wrap("akm_make_dir", _make_dir_tool),
+        ),
+        ToolDef(
+            "akm_delete_file",
+            "删除工作区内的文件或目录。recursive=false（默认）只删除单个文件；recursive=true 可删除目录并递归清除其中所有内容。"
+            "禁止删除工作区根目录。",
+            {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "工作区内要删除的文件或目录路径"},
+                    "recursive": {"type": "boolean", "description": "是否递归删除目录（含其中所有文件），默认 false"},
+                },
+                "required": ["path"],
+            },
+            _wrap("akm_delete_file", _delete_tool),
+        ),
+        ToolDef(
+            "akm_move_file",
+            "在工作区内移动或重命名文件/目录（跨目录改名一次完成，不需要 read+write+delete）。"
+            "目标已存在时需显式传 overwrite=true。",
+            {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "工作区内要移动的源文件或目录路径"},
+                    "dest": {"type": "string", "description": "目标路径（工作区内），目录不存在时自动创建父目录"},
+                    "overwrite": {"type": "boolean", "description": "目标已存在时是否覆盖，默认 false"},
+                },
+                "required": ["path", "dest"],
+            },
+            _wrap("akm_move_file", _move_file_tool),
+        ),
+        ToolDef(
+            "akm_copy_file",
+            "在工作区内复制文件或目录（复制目录需 recursive=true，会自动跳过 node_modules/.git 等忽略目录）。"
+            "目标已存在时需显式传 overwrite=true。",
+            {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "工作区内要复制的源文件或目录路径"},
+                    "dest": {"type": "string", "description": "目标路径（工作区内）"},
+                    "recursive": {"type": "boolean", "description": "源是目录时必须为 true"},
+                    "overwrite": {"type": "boolean", "description": "目标已存在时是否覆盖，默认 false"},
+                },
+                "required": ["path", "dest"],
+            },
+            _wrap("akm_copy_file", _copy_file_tool),
+        ),
+    ])
+    tools.append(ToolDef(
+        "akm_run_shell",
+        "在工作区用 shell 执行命令字符串并返回 stdout+stderr（支持管道、通配符、重定向；cwd 固定为工作区根目录）。"
+        "属主机级进程执行能力，需配合插件策略使用",
+        {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "要执行的 shell 命令字符串"},
+                "timeout": {"type": "integer", "description": "超时秒数，1-300，默认 60"},
+            },
+            "required": ["command"],
+        },
+        _wrap("akm_run_shell", _run_shell_tool),
+        max_result_chars=200_000,
+    ))
+    tools.append(ToolDef(
+        "akm_run_git",
+        "在工作区执行结构化 git 操作并返回输出与退出码。仅支持 status、diff、log、show、add、restore、reset、commit、branch；"
+        "不接受自由命令字符串。",
+        {
+            "type": "object",
+            "properties": {
+                "operation": {"type": "string", "enum": ["status", "diff", "log", "show", "add", "restore", "reset", "commit", "branch"], "description": "要执行的 git 操作"},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "add、restore、reset 必填；diff 可选的工作区相对路径"},
+                "message": {"type": "string", "description": "commit 操作必填的提交说明"},
+                "revision": {"type": "string", "description": "show 操作的 revision，默认 HEAD"},
+                "staged": {"type": "boolean", "description": "diff 是否查看暂存区，默认 false"},
+                "limit": {"type": "integer", "description": "log 返回条数，1-100，默认 20"},
+                "timeout": {"type": "integer", "description": "超时秒数，1-300，默认 60"},
+                "dir": {"type": "string", "description": "git 仓库目录（工作区内，可相对可绝对，含根目录），默认工作区根，等价于 git -C"},
+            },
+            "required": ["operation"],
+        },
+        _wrap("akm_run_git", _run_git_tool),
+        max_result_chars=200_000,
+    ))
     return tools

@@ -32,7 +32,7 @@ def test_save_groups_all_agent_keys_into_nested_config(isolated_config):
     cfg.save_config({"agent_max_turns": 5, "http_proxy_enabled": True})
     raw = _read_raw(isolated_config)
     # 顶层不再散落 agent 相关键
-    for key in ("agent_max_turns", "agent_write_tools_enabled", "tavily_api_key"):
+    for key in ("agent_max_turns", "agent_email_smtp_password", "tavily_api_key"):
         assert key not in raw, f"顶层不应再出现 {key}"
     # agent_config 含全部归组键
     assert set(raw["agent_config"].keys()) == set(cfg.AGENT_GROUP_KEYS)
@@ -51,7 +51,7 @@ def test_load_expands_agent_config_nested(isolated_config):
     assert cfg_loaded["agent_max_turns"] == 7
     assert cfg_loaded["agent_email_enabled"] is True
     # 未配置的归组键仍回默认值
-    assert cfg_loaded["agent_git_enabled"] is False
+    assert cfg_loaded["agent_notify_enabled"] is True
     # 内存层保持扁平，不出现嵌套
     assert "agent_config" not in cfg_loaded
 
