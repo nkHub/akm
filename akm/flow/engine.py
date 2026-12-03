@@ -803,6 +803,10 @@ class WorkflowEngine:
         for wait in (self._human_waits.get(run_id) or {}).values():
             if not wait.done():
                 wait.set_exception(asyncio.CancelledError())
+        # 闸门槽位随取消一并作废：残留的 pendingHumanNodeIds 会让列表/详情继续
+        # 显示「等待审批」，也让 durable 分支把已取消的闸门当成默认目标
+        run["pendingHumanNodeId"] = None
+        run["pendingHumanNodeIds"] = []
         # 释放 run 持有的项目路径锁
         release_path_locks_for_run(run_id)
         for nr in run.get("nodeRuns", {}).values():

@@ -680,6 +680,9 @@ async def test_engine_cancel_rejects_all_human_gates(_monkey_forward, monkeypatc
     assert run["nodeRuns"]["gate_b"]["status"] == "cancelled"
     # 槽位随任务收尾一起清空，残留 future 会让后续审批打到已结束的 run 上
     assert not engine._human_waits.get(run["id"])
+    # 挂起节点集合也要作废：残留会让列表/详情继续显示「等待审批」
+    assert run["pendingHumanNodeIds"] == []
+    assert run["pendingHumanNodeId"] is None
 
 
 # ── 二期：retry ─────────────────────────────────────────────────
