@@ -109,6 +109,19 @@
   - 样式约定：使用 Shadow DOM；`.md` 内已收敛 markdown 标题（`h1`~`h6` ≤ 1.15em）、代码块/引用/表格底色与边框、长单词 `overflow-wrap:anywhere`。注意：**对话框气泡字号与 markdown 样式均在此组件内维护**，页面侧勿再引入全局 markdown 样式，避免双重控制。
   - 来源：独立于 `akm-ui.js`，随日志页单独 `<script>` 引入。
 
+- `akm-plugin-card`
+  - 用途：插件 / 记忆卡片外壳（首页插件列表、知识库记忆卡片共用）
+  - 常用属性：`title`
+  - slot：`icon`（左侧图标）、`desc`（中部描述或指标区）、`actions`（右侧操作）
+  - 约定：图标与操作区由服务端拼好子节点内联进来，组件只做骨架布局、不改写子节点内容，因此长 SVG 与表格可安全透传；未声明 slot 的裸子节点统一并入 `desc` 区
+  - 布局稳定性：宿主需对未初始化卡片做 `visibility: hidden`（见下方「布局稳定性约定」），否则会先以原始槽内容出现再跳一下
+
+- `akm-notification`
+  - 用途：右上角通知堆栈，支持进度条；插件安装 / 更新等长任务的唯一反馈通道
+  - 用法：`akmNotify({ id, type, title, message, progress })`、`akmNotify.update(id, patch)`、`akmNotify.close(id)`
+  - `type`：`info` / `loading` / `success` / `error`；`progress` 传 `0-100`，`null` 或不传则隐藏进度条
+  - 约定：同 `id` 重复 push 视为更新同一条；`loading` 不自动关闭，其余类型默认 5s 后自动关闭。容器固定 `position: fixed` 且 `pointer-events: none`（只有卡片可点），不参与页面布局
+
 ## 布局稳定性约定（避免刷新抖动）
 
 骨架屏/异步内容最容易踩的坑是「先按 A 高度画一遍，数据回来换成 B 高度，整页被顶一下」。当前沉淀的规则：

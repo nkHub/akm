@@ -36,17 +36,20 @@ def _release_key(key: str, expected: tuple[str, str] | None) -> None:
         return
     _holders.pop(key, None)
 
+    # 逐个跳过已取消的等待者：卡在 queue 里的 done() future 若被当成新持有者，
+    # 就没人会再释放它，整个 key 死锁
     queue = _queues.get(key)
-    if not queue:
-        return
-    next_run, next_node, fut = queue.popleft()
-    if not queue:
-        _queues.pop(key, None)
-    # 移交持有权并唤醒下一个等待者
-    holder = (next_run, next_node)
-    _holders[key] = holder
-    if not fut.done():
+    while queue:
+        next_run, next_node, fut = queue.popleft()
+        if not queue:
+            _queues.pop(key, None)
+        if fut.done():
+            continue
+        # 移交持有权并唤醒下一个等待者
+        holder = (next_run, next_node)
+        _holders[key] = holder
         fut.set_result(holder)
+        return
 
 
 async def acquire_path_lock(project_path: str | None, run_id: str, node_id: str) -> Callable[[], None]:
@@ -82,10 +85,12 @@ async def acquire_path_lock(project_path: str | None, run_id: str, node_id: str)
 
 
 def release_path_locks_for_run(run_id: str) -> None:
-    """取消 run 持有的锁，并拒绝其仍在排队的等待者。"""
-    for key in list(_holders):
-        if _holders[key][0] == run_id:
-            _release_key(key, _holders[key])
+    """取消 run 持有的锁，并拒绝其仍在排队的等待者。
+
+    必须先拒掉排队者、再释放持有权：_release_key 会把队首直接提升为新持有者，
+    而队首很可能就是该 run 自己的等待者。先释放等于把它自己抬成持有者，
+    可 run 已取消、没人会再释放，锁就永久漏在那里。
+    """
     for key in list(_queues):
         keep: deque[tuple[str, str, asyncio.Future]] = deque()
         for run, node, fut in _queues[key]:
@@ -98,6 +103,9 @@ def release_path_locks_for_run(run_id: str) -> None:
             _queues[key] = keep
         else:
             _queues.pop(key, None)
+    for key in list(_holders):
+        if _holders[key][0] == run_id:
+            _release_key(key, _holders[key])
 
 
 def path_lock_debug() -> dict:

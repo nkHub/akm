@@ -234,6 +234,10 @@ async def _run_opencode_cli(opts: dict, timeout_ms: int, model_ref: str | None) 
                 "mode": "cli",
             }
         raise TimeoutError(f"Opencode CLI timed out after {timeout_ms}ms") from None
+    except asyncio.CancelledError:
+        # 取消时子进程组仍在写同一个仓库，不整组杀掉等于没取消
+        _kill_process_tree(proc)
+        raise
     finally:
         if not settled:
             for t in reader_tasks:

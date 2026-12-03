@@ -1,4 +1,5 @@
 """插件管理器 — 扫描、加载、生命周期管理、配置读写、Hook 管道执行"""
+import asyncio
 import json
 import logging
 import re
@@ -72,6 +73,9 @@ _MARKET_RAW_URL = f"https://raw.githubusercontent.com/{_MARKET_REPO}/{_MARKET_BR
 _MARKET_INDEX_PATH = "plugins/plugins.json"
 # 市场数据内存缓存有效期（秒）。打开插件页会拉取一次，5 分钟内不重复请求。
 _MARKET_CACHE_TTL = 300
+# 单个插件 hook 的执行上限（秒）。插件在宿主事件循环里跑，任一 hook 同步阻塞
+# 或死等都会卡住整条代理链路，因此每个 hook 调用都要限时。
+_HOOK_TIMEOUT_SEC = 30.0
 # 单插件 zip 下载上限（字节），避免异常大包拖垮下载与磁盘。
 _MARKET_PLUGIN_MAX_BYTES = 30 * 1024 * 1024
 
@@ -592,6 +596,12 @@ class PluginManager:
 
     # ── Hook 管道执行 ──
 
+    @staticmethod
+    def _fail_closed(plugin: PluginBase) -> bool:
+        """插件是否声明为安全策略类：hook 异常时按阻断而非放行处理。"""
+        meta = plugin.meta
+        return bool(meta is not None and meta.fail_closed)
+
     async def run_hook(self, hook: str, ctx: RequestContext | None = None, **kwargs):
         """管道执行 hook：按 priority 从小到大，共享同一 RequestContext。
 
@@ -645,12 +655,15 @@ class PluginManager:
         for plugin in candidates:
             try:
                 if hook == "on_upstream_error":
-                    ret = await plugin.on_upstream_error(
-                        ctx,
-                        status_code=int(kwargs.get("status_code", 0) or 0),
-                        error_type=str(kwargs.get("error_type", "http") or "http"),
-                        attempt=int(kwargs.get("attempt", 0) or 0),
-                        key=kwargs.get("key") if kwargs.get("key") is not None else ctx.key,
+                    ret = await asyncio.wait_for(
+                        plugin.on_upstream_error(
+                            ctx,
+                            status_code=int(kwargs.get("status_code", 0) or 0),
+                            error_type=str(kwargs.get("error_type", "http") or "http"),
+                            attempt=int(kwargs.get("attempt", 0) or 0),
+                            key=kwargs.get("key") if kwargs.get("key") is not None else ctx.key,
+                        ),
+                        timeout=_HOOK_TIMEOUT_SEC,
                     )
                     # 第一个非 None 即为最终决策
                     if ret is not None and upstream_action is None:
@@ -661,7 +674,9 @@ class PluginManager:
                     # 每轮选 Key 前清除上一轮 skip 标记
                     if ctx.is_skip_key:
                         ctx.clear_action()
-                    ret = await plugin.on_key_selected(ctx)
+                    ret = await asyncio.wait_for(
+                        plugin.on_key_selected(ctx), timeout=_HOOK_TIMEOUT_SEC
+                    )
                     if ctx.is_skip_key:
                         # 立即停止管道，避免后续插件把已跳过的 key 计入 in-flight
                         break
@@ -680,7 +695,9 @@ class PluginManager:
                     continue
 
                 if hook == "on_request":
-                    ret = await plugin.on_request(ctx)
+                    ret = await asyncio.wait_for(
+                        plugin.on_request(ctx), timeout=_HOOK_TIMEOUT_SEC
+                    )
                     # 插件可直接 ctx.set_block；也可返回控制结构（兼容旧写法）
                     if isinstance(ret, dict) and (
                         ret.get("type") == "block" or ret.get("__akm_action__") == "block"
@@ -705,22 +722,38 @@ class PluginManager:
                     continue
 
                 if hook == "on_response":
-                    ret = await plugin.on_response(ctx)
+                    ret = await asyncio.wait_for(
+                        plugin.on_response(ctx), timeout=_HOOK_TIMEOUT_SEC
+                    )
                     if isinstance(ret, dict):
                         ctx.response = ret
                     continue
 
                 # 未知 hook：尽力以 ctx 调用
-                ret = await getattr(plugin, hook)(ctx)
+                ret = await asyncio.wait_for(
+                    getattr(plugin, hook)(ctx), timeout=_HOOK_TIMEOUT_SEC
+                )
                 if ret is not None:
                     logger.debug(
                         f"[PluginManager] {plugin.name}.{hook} 返回了非标准值: {type(ret)}"
                     )
 
             except Exception as e:
-                logger.error(
-                    f"[PluginManager] {plugin.name}.{hook} 异常: {e}"
-                )
+                if isinstance(e, asyncio.TimeoutError):
+                    logger.error(
+                        "[PluginManager] %s.%s 超时（超过 %.0f 秒），本次调用已取消",
+                        plugin.name, hook, _HOOK_TIMEOUT_SEC,
+                    )
+                else:
+                    logger.error("[PluginManager] %s.%s 异常: %s", plugin.name, hook, e)
+                if hook == "on_request" and self._fail_closed(plugin):
+                    # 安全策略插件 fail-closed：异常代表「策略未知」，不能当作放行
+                    if not ctx.is_block:
+                        ctx.set_block(
+                            status_code=500,
+                            error=f"安全策略插件 {plugin.name} 执行失败，请求已被拒绝",
+                        )
+                    break
                 continue
 
         if hook == "on_upstream_error":

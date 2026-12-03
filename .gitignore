@@ -166,7 +166,8 @@ Thumbs.db
 
 # Project specific
 *.db
-~/.akm/
+# 本地数据目录：gitignore 里的 ~ 不会被展开，只有仓库内的 .akm/ 才有意义
+.akm/
 .opencode/
 tempCodeRunnerFile.py
 .codegraph/

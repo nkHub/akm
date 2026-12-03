@@ -25,9 +25,9 @@ from akm.agent_runtime.router import router as agent_router
 from akm.agent_runtime.service import initialize_agent_runtime
 from akm.markdown_kb_mcp import router as markdown_kb_mcp_router
 from akm.key_pool import (
-    list_keys, add_key, get_key, set_api_key,
-    set_priority, set_base_url, set_status, remove_key,
-    set_provider, set_models, set_auth_header, set_provider_models, key_model_list,
+    list_keys, add_key, get_key, update_key_fields,
+    set_status, remove_key,
+    set_provider_models, key_model_list,
     get_usage_query_config, set_usage_query_config, update_usage_data, _safe_json_parse,
     _normalize_csv_models, resolve_upstream_model,
 )
@@ -82,8 +82,9 @@ class _UsageQueryScheduler:
                 await self._check_and_query()
             except asyncio.CancelledError:
                 break
-            except Exception:
-                pass
+            except Exception as exc:
+                # 后台任务异常若直接吞掉，用量查询会静默失效且无从排查
+                logger.warning(f"后台用量查询调度异常：{exc}", exc_info=True)
 
     async def _check_and_query(self) -> None:
         """扫描所有 key，对到期未查询的执行用量查询，存储原始响应供前端 extractor 解析"""
@@ -262,6 +263,10 @@ async def global_exception_handler(request: Request, exc: Exception):
     )
 logger = logging.getLogger("akm")
 
+
+# 转发入口的 JSON 请求体上限。图片/长上下文请求正常在几 MB 量级，
+# 这里只拦明显异常的（防一次 json() 把整个进程读爆）。
+_MAX_JSON_BODY_BYTES = 64 * 1024 * 1024
 DEFAULT_IMAGE_GENERATION_MODEL = "gpt-image-2"
 
 # 转换告警码 -> 可读文案（供日志 API 补充派生字段）
@@ -1265,8 +1270,16 @@ def _write_key_change_log(event: str, alias: str, details: dict | None = None) -
         "alias": str(alias or ""),
         "details": details or {},
     }
-    with open(get_keys_log_path(), "a", encoding="utf-8") as f:
-        f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    try:
+        # 审计写入失败不该把「Key 已成功入库」的请求变成 500
+        line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        fd = os.open(get_keys_log_path(), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except Exception as exc:
+        logger.warning(f"keys.log 写入失败（{event} / {alias}）：{exc}")
 
 
 def _load_keys_with_latency() -> tuple[list[dict], list]:
@@ -1394,14 +1407,17 @@ async def api_update_key(alias: str, request: Request):
 
     before = _sanitize_key_snapshot(existing)
 
-    set_provider(alias, payload["provider"])
-    set_base_url(alias, payload["base_url"] or "")
-    set_auth_header(alias, payload["auth_header"])
-    set_models(alias, payload["models"])
-    set_priority(alias, payload["priority"])
-    set_provider_models(alias, payload["provider_models"])
-    if "api_key" in body and body.get("api_key"):
-        set_api_key(alias, payload["api_key"])
+    # 单事务写入：中途失败不会留下「改了一半」的配置
+    update_key_fields(
+        alias,
+        provider=payload["provider"],
+        base_url=payload["base_url"] or "",
+        auth_header=payload["auth_header"],
+        models=payload["models"],
+        priority=payload["priority"],
+        provider_models=payload["provider_models"],
+        api_key=payload["api_key"] if ("api_key" in body and body.get("api_key")) else None,
+    )
 
     after = get_key(alias)
     _write_key_change_log(
@@ -2310,6 +2326,10 @@ async def _build_usage_metrics(
 
 # ── 统计内存缓存（30 秒过期，减少重复解析）──
 _stats_cache: dict[str, tuple[float, dict]] = {}
+# 统计接口跑在线程池里，缓存会被多线程同时读写；cache_key 含 fetched_at/配置签名，
+# 每次 models.dev 同步都会产生新键，不淘汰就会无界增长。
+_stats_cache_lock = threading.Lock()
+_STATS_CACHE_MAX_ENTRIES = 64
 
 #: 报错趋势折线图每个数据点展示的高频报错条数、单条报错截断长度、单桶保留的不同报错上限
 _ERROR_TOP_N = 3
@@ -2373,8 +2393,10 @@ def _get_stats(days: int) -> dict:
     )
     now = time.time()
     cache_key = f"days={days}|estimated={1 if include_estimated_usage else 0}|cost={cost_cache_sig}"
-    if cache_key in _stats_cache:
-        ts, data = _stats_cache[cache_key]
+    with _stats_cache_lock:
+        cached = _stats_cache.get(cache_key)
+    if cached:
+        ts, data = cached
         if now - ts < max(1, int(load_config().get("stats_cache_ttl_sec", 60) or 60)):
             result = dict(data)
             result["cached_at"] = datetime.fromtimestamp(ts, tz).strftime("%Y-%m-%d %H:%M:%S")
@@ -2703,7 +2725,11 @@ def _get_stats(days: int) -> dict:
         result["cost_default_currency"] = cost_default_currency
     now_ts = time.time()
     result["cached_at"] = datetime.fromtimestamp(now_ts, tz).strftime("%Y-%m-%d %H:%M:%S")
-    _stats_cache[cache_key] = (now_ts, result)
+    with _stats_cache_lock:
+        if len(_stats_cache) >= _STATS_CACHE_MAX_ENTRIES:
+            # 键里含 fetched_at，旧键永远等不到新请求复用，直接整体清掉最省事
+            _stats_cache.clear()
+        _stats_cache[cache_key] = (now_ts, result)
     return result
 
 
@@ -3535,6 +3561,14 @@ async def _handle_ai_request(request: Request, api_path: str):
                     content={"detail": "不支持的 Content-Type，需要 application/json"},
                 )
 
+            # 先看声明长度再解析：json() 会把整个 body 读进内存，超大请求
+            # 直接拒绝比解析到一半 OOM 更好定位
+            declared = request.headers.get("content-length")
+            if declared and declared.isdigit() and int(declared) > _MAX_JSON_BODY_BYTES:
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": f"请求体过大（{declared} 字节），上限 {_MAX_JSON_BODY_BYTES} 字节"},
+                )
             body = await request.json()
         if api_path == "images/generations" and not str(body.get("model") or "").strip():
             # 图片生成目前仅接了纯透传链路，这里仅在缺省时回填默认模型。

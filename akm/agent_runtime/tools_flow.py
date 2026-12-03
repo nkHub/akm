@@ -242,6 +242,7 @@ def get_flow_run_tool(run_id: str, *, app: FastAPI) -> dict[str, Any]:
             "workflowId": run.get("workflowId", ""),
             "status": run.get("status", ""),
             "pendingHumanNodeId": run.get("pendingHumanNodeId"),
+            "pendingHumanNodeIds": run.get("pendingHumanNodeIds") or [],
             "prompt": str(run_input.get("prompt") or "")[:500],
             "variables": run_input.get("variables") or {},
             "totals": run.get("totals", {}),

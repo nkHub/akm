@@ -1949,3 +1949,57 @@ async def test_run_stream_uses_configured_max_turns(monkeypatch):
 
     joined = "".join(events)
     assert "达到最大轮次限制 (2)" in joined, joined[-400:]
+
+
+async def test_loop_tunables_hot_reload(monkeypatch):
+    """可调参数每轮重读：界面上改阈值不该要求重启进程才生效。"""
+    cfg = {
+        "agent_max_context_tokens": 1000,
+        "agent_keep_recent_messages": 5,
+        "agent_context_warning_ratio": 0.5,
+        "agent_tool_retry_max_retries": 2,
+        "agent_max_tool_calls": 3,
+    }
+    monkeypatch.setattr("akm.agent_runtime.loop.load_config", lambda: dict(cfg))
+    loop = AgentLoop(http_client=None, tool_registry=ToolRegistry())
+    assert loop._max_context_tokens == 1000
+    assert loop._keep_recent_messages == 5
+    assert loop._context_warning_ratio == 0.5
+    assert loop._tool_retry_max == 2
+    assert loop._max_tool_calls == 3
+
+    cfg.update({
+        "agent_max_context_tokens": 2000,
+        "agent_keep_recent_messages": 8,
+        "agent_context_warning_ratio": 0.9,
+        "agent_tool_retry_max_retries": 0,
+        "agent_max_tool_calls": 9,
+    })
+    loop._refresh_tunables()
+    assert loop._max_context_tokens == 2000
+    assert loop._keep_recent_messages == 8
+    assert loop._context_warning_ratio == 0.9
+    assert loop._tool_retry_max == 0
+    assert loop._max_tool_calls == 9
+
+
+async def test_run_stream_refreshes_tunables_per_request(monkeypatch):
+    """真正跑一轮时会重读配置，而不是沿用构造期的值。"""
+    cfg = {"agent_max_tool_calls": 3}
+    monkeypatch.setattr("akm.agent_runtime.loop.load_config", lambda: dict(cfg))
+    response = FakeStreamResponse(
+        200,
+        [_sse({"choices": [{"delta": {"content": "hi"}}]}), "data: [DONE]\n\n"],
+    )
+
+    async def forward(*_args, **_kwargs):
+        return {"stream": True, "response": response, "status_code": 200, "provider": "t", "key_alias": "k"}
+
+    monkeypatch.setattr("akm.proxy.forward_request", forward)
+    loop = AgentLoop(http_client=None, tool_registry=ToolRegistry())
+    assert loop._max_tool_calls == 3
+
+    cfg["agent_max_tool_calls"] = 7
+    assert loop._max_tool_calls == 3  # 还没跑，改动不生效
+    _ = [chunk async for chunk in loop.run_stream([{"role": "user", "content": "hi"}])]
+    assert loop._max_tool_calls == 7

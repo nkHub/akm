@@ -231,6 +231,8 @@ akm/
 | `required` | bool | | 是否不可禁用，默认 `false` |
 | `priority` | int | | 同 hook 插件的执行优先级，0-999，越小越先，默认 `100` |
 | `converts` | object | converter 时必需 | `{ "from": "responses", "to": "chat" }` |
+| `fail_closed` | bool | | 安全策略类插件：hook 抛异常/超时时阻断请求而非跳过，默认 `false` |
+| `permissions` | string[] | | 声明需要的宿主能力（如 `fs:read`）；当前仅声明与展示，运行期不拦截 |
 | `settings` | object[] | | 配置项定义，见 5.4 节 |
 
 ### 5.4 插件配置
@@ -601,7 +603,7 @@ ctx → [plugin A (priority=10)] → [plugin B (priority=50)] → [plugin C (pri
 
 路由前缀 `routes_prefix=/api/webhook-notifier`：`GET /status`、`GET /recent`（无独立插件页 / 无 SSE）。未配置 `webhook_url` 时仍可只走 App 通道。
 
-项目本地 `mcp_tool_gateway`（默认关闭）维护 HTTP 工具注册表：可选在 `on_request` 注入/剥离 `tools` 声明，并通过 `routes_prefix=/api/mcp-tools` 暴露 `GET /status`、`GET /list`、`POST /call`。默认仅允许本机 host，参数体积与超时受限；它不自动执行模型返回的 tool_calls，与 `tool_policy_guard` 互补。
+项目本地 `mcp_tool_gateway`（默认关闭）维护 HTTP 工具注册表：可选在 `on_request` 注入/剥离 `tools` 声明，并通过 `routes_prefix=/api/mcp-tools` 暴露 `GET /status`、`GET /list`、`POST /call`。默认仅允许本机 host，参数体积与超时受限；`/call` 的**回包也有上限**（2MB，流式读并在上限处截断，结果带 `truncated` 标记）——工具端点由用户自行配置、不受宿主控制，不设上限时一个超大响应就能吃满内存并灌满模型上下文。解析后的工具表按 `tools_json` + host 白名单 + 默认超时做缓存，配置不变时不重复解析。它不自动执行模型返回的 tool_calls，与 `tool_policy_guard` 互补。
 
 **流式还原**：proxy 成功流式返回时附带 `request_context`（同一 `RequestContext`）与兼容字段 `local_request=ctx.request`。server 优先从 `request_context.bag_get("data_filter_guard.reverse_map")` 取映射，在 **yield 前** 调用 `reverse_stream_chunk` 做增量还原（`on_response` 只影响流结束后的审计 capture，不改已下发 chunk）。兼容旧路径上 request 内 `__akm_reverse_map__`。
 
@@ -611,7 +613,11 @@ ctx → [plugin A (priority=10)] → [plugin B (priority=50)] → [plugin C (pri
 - 假阳性超限放行前仍尝试精确+宽松换回；流结束 `reverse_stream_flush` 冲 content 缓冲与 pending（SSE 模式可合成最小 delta 帧）。
 - **流式响应安全扫描**：与上述字段级路径对齐——抽离 `_match_stream_rules` / `_stream_guard_ingest_*`，对 content 类字段按 `stream_guard_cache_chars` 做滑动窗口匹配，边 yield 边扫；规则命中即按 action 处理；流式 mask 统一退化为 block（无法回写已透传 chunk）。
 
-**崩溃隔离**：每个 hook 被 `try/except` 包裹，单个插件抛异常时跳过该插件（保留 ctx 原样传给下一个），不中断管道也不影响主链路。异常记录到日志。
+**崩溃隔离**：每个 hook 都被 `asyncio.wait_for`（默认 30 秒，`plugin_manager._HOOK_TIMEOUT_SEC`）与 `try/except` 双重包裹。插件抛异常或超时都只影响它自己——保留 ctx 原样传给下一个，不中断管道也不影响主链路，异常与超时都记 error 日志。之所以要限时：插件跑在宿主事件循环里，一个同步阻塞的 hook 会卡住整条代理链路。
+
+**fail-closed（安全策略插件）**：`plugin.json` 里声明 `"fail_closed": true` 的插件（当前为 `tool_policy_guard`）在 `on_request` 抛异常或超时时**不跳过，而是直接阻断请求**（HTTP 500，错误信息带上插件名）。安全策略的异常意味着「策略未知」，按放行处理等于策略失效。其余插件保持 fail-open（跳过自己）。
+
+**`permissions` 声明**：`plugin.json` 可用 `"permissions": ["fs:read"]` 之类声明插件需要的宿主能力。当前**仅作声明与展示，运行期不做拦截**——第三方代码仍在宿主进程内 `exec_module`，真正隔离需要独立进程，属未做的边界。
 
 
 ### 8.5 matcher 并发/慢 key 旁路策略（model_matcher）

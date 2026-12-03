@@ -7,6 +7,8 @@
   "builtin": false,
   "default_enabled": false,
   "priority": 30,
+  "fail_closed": true,
+  "permissions": ["fs:read"],
   "hooks": {
     "on_request": true
   },

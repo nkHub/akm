@@ -37,5 +37,9 @@ class PluginMeta(BaseModel):
         "on_upstream_error": False,
         "on_response": False
     }
+    fail_closed: bool = False    # 安全策略类插件：hook 抛错或超时时按阻断处理，避免策略异常被静默放行
+    # 插件声明需要使用的宿主能力（如 fs / network / shell）。当前仅作声明与展示，
+    # 运行期不拦截——真正隔离需要独立进程，见 docs/design/plugin-system.md 的边界说明。
+    permissions: list[str] = []
     settings: list[SettingDef] = []
     converts: list[dict] = []    # [{ "from": "responses", "to": "chat" }, ...]

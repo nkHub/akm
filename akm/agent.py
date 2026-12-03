@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Optional
 from akm import __version__
 from akm.config import get as config_get
+from akm.config import write_text_atomic
 
 
 # 末尾版本段的判定：v1 / v4 / v1beta 这类都算「地址已经到版本层」。
@@ -375,8 +376,8 @@ def _save_custom_agents() -> None:
             custom[name] = _agent_to_dict(agent)
 
     config[CUSTOM_AGENTS_KEY] = custom
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2, ensure_ascii=False)
+    # 与 save_config 并发写同一个 config.json，必须走原子替换
+    write_text_atomic(config_path, json.dumps(config, indent=2, ensure_ascii=False))
 
 
 def load_custom_agents() -> None:

@@ -25,12 +25,31 @@ def get_db_path() -> str:
 
 
 def get_connection() -> sqlite3.Connection:
-    """获取数据库连接，启用 WAL 模式和外键"""
-    conn = sqlite3.connect(get_db_path())
-    conn.execute("PRAGMA journal_mode=WAL")
+    """获取数据库连接，等待锁并开启外键。
+
+    journal_mode=WAL 是写进数据库文件的持久设置，只需在 init_db 里设一次；
+    每条连接重复执行它会在每次建连时争一次写锁，反而加剧并发写冲突。
+    """
+    conn = sqlite3.connect(get_db_path(), timeout=15)
+    conn.execute("PRAGMA busy_timeout=15000")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _add_column(conn: sqlite3.Connection, table: str, column: str, decl: str) -> None:
+    """按需给表补列：先查 table_info，只有确实缺列才 ALTER。
+
+    旧实现靠「ALTER 失败就当列已存在」吞掉 OperationalError，会把锁超时、磁盘
+    错误一起当成迁移成功，事后无法判断迁移是否真的执行过。
+    """
+    existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if not existing:
+        # 表还不存在时 PRAGMA 返回空集，交给建表语句处理，不在这里盲加列
+        return
+    if column in existing:
+        return
+    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
 
 
 def init_db(conn: sqlite3.Connection) -> None:
@@ -144,78 +163,38 @@ def init_db(conn: sqlite3.Connection) -> None:
             value TEXT DEFAULT ''
         );
     """)
-    # 迁移旧表，添加新列（忽略已存在的错误）
+    # WAL 只在建库时设一次（持久写入库文件头），不必每条连接重复
+    conn.execute("PRAGMA journal_mode=WAL")
+    # 迁移旧表补列，缺哪列补哪列
     _migrate_audit_columns(conn)
     conn.commit()
 
 
 def _migrate_audit_columns(conn: sqlite3.Connection) -> None:
-    """增量迁移：为旧数据库添加新列"""
-    # keys 表 — auth_header
-    try:
-        conn.execute("ALTER TABLE keys ADD COLUMN auth_header TEXT DEFAULT 'Bearer {api_key}'")
-    except sqlite3.OperationalError:
-        pass
-    # keys 表 — provider_models 列
-    try:
-        conn.execute("ALTER TABLE keys ADD COLUMN provider_models TEXT DEFAULT ''")
-    except sqlite3.OperationalError:
-        pass
-    # audit_logs 表 — request_headers 列
-    try:
-        conn.execute("ALTER TABLE audit_logs ADD COLUMN request_headers TEXT DEFAULT ''")
-    except sqlite3.OperationalError:
-        pass
-    # audit_logs 表 — 三段式审计信息列（客户端请求头/客户端请求体/上游请求头）
-    for col in ["client_request_headers", "client_request_body", "upstream_request_headers", "upstream_response_body"]:
-        try:
-            conn.execute(f"ALTER TABLE audit_logs ADD COLUMN {col} TEXT DEFAULT ''")
-        except sqlite3.OperationalError:
-            pass
-    # audit_logs 表 — 逐次 key 尝试记录（attempts，JSON 数组）
-    try:
-        conn.execute("ALTER TABLE audit_logs ADD COLUMN attempts TEXT DEFAULT ''")
-    except sqlite3.OperationalError:
-        pass
-    # audit_logs 表 — 协议转换标记列（converted：1=发生转换，0=明确未转换，NULL=旧数据未打标）
-    try:
-        conn.execute("ALTER TABLE audit_logs ADD COLUMN converted INTEGER")
-    except sqlite3.OperationalError:
-        pass
-    # 持久化请求当时实际发出的模型，而不是日后按可能已变更的 Key 配置推断。
-    try:
-        conn.execute("ALTER TABLE audit_logs ADD COLUMN upstream_model TEXT DEFAULT ''")
-    except sqlite3.OperationalError:
-        pass
-    # audit_logs 表 — 换模型检测列
-    # response_model：上游原始响应里的 model 名（未取到留空串）
-    # model_mismatch：NULL=没取到，0=一致，1=被换
-    try:
-        conn.execute("ALTER TABLE audit_logs ADD COLUMN response_model TEXT DEFAULT ''")
-    except sqlite3.OperationalError:
-        pass
-    try:
-        conn.execute("ALTER TABLE audit_logs ADD COLUMN model_mismatch INTEGER")
-    except sqlite3.OperationalError:
-        pass
-    # audit_logs 表 — token 列
-    for col, default in [
-        ("prompt_tokens", "0"),
-        ("completion_tokens", "0"),
-        ("total_tokens", "0"),
-        ("cached_tokens", "0"),
-        ("cache_creation_tokens", "0"),
-    ]:
-        try:
-            conn.execute(f"ALTER TABLE audit_logs ADD COLUMN {col} INTEGER DEFAULT {default}")
-        except sqlite3.OperationalError:
-            pass
-    # keys 表 — 用量查询配置列
+    """增量迁移：为旧数据库补齐新列（幂等，按列的实际情况判断）"""
+    _add_column(conn, "keys", "auth_header", "TEXT DEFAULT 'Bearer {api_key}'")
+    _add_column(conn, "keys", "provider_models", "TEXT DEFAULT ''")
+    _add_column(conn, "audit_logs", "request_headers", "TEXT DEFAULT ''")
+    # 三段式审计信息列：客户端请求头 / 客户端请求体 / 上游请求头 / 上游响应体
+    for col in ("client_request_headers", "client_request_body", "upstream_request_headers", "upstream_response_body"):
+        _add_column(conn, "audit_logs", col, "TEXT DEFAULT ''")
+    # 逐次 key 尝试记录（attempts，JSON 数组）
+    _add_column(conn, "audit_logs", "attempts", "TEXT DEFAULT ''")
+    # 协议转换标记（1=发生转换，0=明确未转换，NULL=旧数据未打标）
+    _add_column(conn, "audit_logs", "converted", "INTEGER")
+    # 请求当时实际发出的模型，而不是日后按可能已变更的 Key 配置推断
+    _add_column(conn, "audit_logs", "upstream_model", "TEXT DEFAULT ''")
+    # 换模型检测：response_model 是上游原始响应里的 model 名（未取到留空串），
+    # model_mismatch 三态必须区分（NULL=没取到，0=一致，1=被换，未知不能当干净）
+    _add_column(conn, "audit_logs", "response_model", "TEXT DEFAULT ''")
+    _add_column(conn, "audit_logs", "model_mismatch", "INTEGER")
+    for col in ("prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "cache_creation_tokens"):
+        _add_column(conn, "audit_logs", col, "INTEGER DEFAULT 0")
     _migrate_key_usage_columns(conn)
 
 
 def _migrate_key_usage_columns(conn: sqlite3.Connection) -> None:
-    """迁移：keys 表添加用量查询相关列"""
+    """迁移：keys 表补齐用量查询相关列"""
     for col, col_type, default in [
         ("usage_query_script", "TEXT", "''"),
         ("usage_query_interval_m", "INTEGER", "0"),
@@ -229,10 +208,7 @@ def _migrate_key_usage_columns(conn: sqlite3.Connection) -> None:
         # enabled 只表示开关状态，interval_m 只表示间隔，互不覆盖。
         ("usage_query_enabled", "INTEGER", "0"),
     ]:
-        try:
-            conn.execute(f"ALTER TABLE keys ADD COLUMN {col} {col_type} DEFAULT {default}")
-        except sqlite3.OperationalError:
-            pass
+        _add_column(conn, "keys", col, f"{col_type} DEFAULT {default}")
     # 修正旧版迁移残留：早期版本 usage_query_interval_m 默认值为 5，
     # SQLite 不支持 ALTER COLUMN 修改 DEFAULT，需对从未手动配置过的 Key
     # 显式重置为 0（无脚本且间隔为旧默认值 5 的视为未配置）。
@@ -242,18 +218,13 @@ def _migrate_key_usage_columns(conn: sqlite3.Connection) -> None:
     # 拆列后的一次性回填：升级前「间隔 > 0」就是「已开启」，据此把状态搬到
     # usage_query_enabled。只在首次新增该列后写一次（用新增列的默认值占比判断，
     # 避免每次启动都覆盖用户已经关掉的开关）。
-    try:
-        total = conn.execute("SELECT COUNT(*) AS c FROM keys").fetchone()["c"]
+    total = conn.execute("SELECT COUNT(*) AS c FROM keys").fetchone()["c"]
+    if total:
         enabled_count = conn.execute(
             "SELECT COUNT(*) AS c FROM keys WHERE usage_query_enabled = 1"
         ).fetchone()["c"]
-        # 全部都是默认值 0，且确实存在「间隔>0」的老配置 → 视为从未回填过
-        if enabled_count == 0 and total > 0:
-            conn.execute(
-                "UPDATE keys SET usage_query_enabled = 1 WHERE usage_query_interval_m > 0"
-            )
-    except (sqlite3.OperationalError, TypeError):
-        pass
+        if enabled_count == 0:
+            conn.execute("UPDATE keys SET usage_query_enabled = 1 WHERE usage_query_interval_m > 0")
 
 
 # ── 定时任务（scheduled_tasks）CRUD 辅助 ─────────────────────

@@ -24,6 +24,10 @@ from fastapi import APIRouter, Body, HTTPException
 
 from akm.plugins import PluginBase
 
+# 单个工具响应的回读上限。工具端点由用户配置、不受宿主控制，
+# 不设上限时一个超大响应就能把内存和模型上下文全部灌满。
+_MAX_RESULT_BYTES = 2 * 1024 * 1024
+
 
 router = APIRouter()
 _plugin_instance: "Plugin | None" = None
@@ -98,6 +102,16 @@ class Plugin(PluginBase):
 
     def _parse_tools(self, cfg: dict) -> list[dict]:
         """解析 tools_json，过滤非法项并规范化字段。"""
+        # 配置未变时复用上次解析结果：on_request 与 /call 都是热路径，
+        # 每次重解析整份 tools_json 纯属浪费。
+        cache_key = (
+            cfg["tools_json"],
+            tuple(cfg["allowed_url_hosts"]),
+            cfg["default_timeout_seconds"],
+        )
+        cached = getattr(self, "_tools_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
         raw = cfg["tools_json"].strip() or "[]"
         try:
             data = json.loads(raw)
@@ -153,6 +167,7 @@ class Plugin(PluginBase):
                 }
             )
             seen.add(name)
+        self._tools_cache = (cache_key, tools)
         return tools
 
     def _url_allowed(self, url: str, allowed_hosts: list[str]) -> bool:
@@ -347,14 +362,26 @@ class Plugin(PluginBase):
                         str(k): v if isinstance(v, (str, int, float, bool)) or v is None else json.dumps(v, ensure_ascii=False)
                         for k, v in arguments.items()
                     }
-                    resp = await client.get(tool["url"], params=params, headers=headers)
+                    stream = client.stream(tool["url"], params=params, headers=headers)
                 else:
-                    resp = await client.request(
+                    stream = client.stream(
                         method,
                         tool["url"],
                         content=body_bytes,
                         headers=headers,
                     )
+                async with stream as resp:
+                    status_code = resp.status_code
+                    content_type = resp.headers.get("content-type", "")
+                    # 逐块读并在上限处截断：不落地完整响应，避免超大回包吃满内存
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in resp.aiter_bytes():
+                        if total >= _MAX_RESULT_BYTES:
+                            break
+                        take = min(len(chunk), _MAX_RESULT_BYTES - total)
+                        chunks.append(chunk[:take])
+                        total += take
         except httpx.TimeoutException as exc:
             self.logger.warning("[mcp_tool_gateway] 工具超时 %s: %s", name, exc)
             raise HTTPException(status_code=504, detail=f"工具超时: {name}") from exc
@@ -362,20 +389,21 @@ class Plugin(PluginBase):
             self.logger.warning("[mcp_tool_gateway] 工具请求失败 %s: %s", name, exc)
             raise HTTPException(status_code=502, detail=f"工具请求失败: {exc}") from exc
 
-        content_type = resp.headers.get("content-type", "")
-        text = resp.text
+        raw_body = b"".join(chunks)
+        text = raw_body.decode("utf-8", errors="replace")
         result_body: Any
         if "application/json" in content_type.lower():
             try:
-                result_body = resp.json()
+                result_body = json.loads(text)
             except ValueError:
                 result_body = text
         else:
             result_body = text
 
         return {
-            "ok": 200 <= resp.status_code < 300,
+            "ok": 200 <= status_code < 300,
             "name": name,
-            "status_code": resp.status_code,
+            "status_code": status_code,
             "result": result_body,
+            "truncated": total >= _MAX_RESULT_BYTES,
         }

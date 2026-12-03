@@ -132,7 +132,7 @@ def test_resolve_pi_binary(monkeypatch):
     monkeypatch.setattr(os, "access", lambda p, mode: True)
     assert _resolve_pi_binary() == "/usr/local/bin/pi"
 
-    # 3) 全部未命中返回 None（由 _is_start_failure 判定后回退 mock）
+    # 3) 全部未命中返回 None（由 _run_pi_cli 直接报错让节点 failed）
     monkeypatch.setattr(os.path, "isfile", lambda p: False)
     assert _resolve_pi_binary() is None
 
@@ -556,6 +556,130 @@ async def test_engine_human_resume_wrong_state(_monkey_forward, monkeypatch):
     # 此时再 resume 应报错（run 已终态）
     with pytest.raises(ValueError):
         await engine.resume(run["id"], {"action": "approve"})
+
+
+def _two_gate_workflow() -> dict:
+    """两个 human 闸门并行的工作流：intake → gate_a / gate_b → output。
+
+    用于验证「同 run 多个闸门同时在等」的调度与审批行为。
+    """
+
+    def node(nid: str, ntype: str) -> dict:
+        return {
+            "id": nid,
+            "type": ntype,
+            "data": {
+                "label": nid,
+                "modelId": "gpt-test",
+                "executor": "llm",
+                "artifactKey": nid,
+                "systemPrompt": nid,
+                "userPromptTemplate": f"USER:{nid}",
+            },
+        }
+
+    edges = [
+        {"id": "e0", "source": "node_intake", "target": "gate_a"},
+        {"id": "e1", "source": "node_intake", "target": "gate_b"},
+        {"id": "e2", "source": "gate_a", "target": "node_output"},
+        {"id": "e3", "source": "gate_b", "target": "node_output"},
+    ]
+    return {
+        "id": "wf_two_gates",
+        "name": "双闸门",
+        "version": 1,
+        "variables": {"projectPath": ".", "maxNodeVisits": "3"},
+        "nodes": [
+            node("node_intake", "intake"),
+            node("gate_a", "human"),
+            node("gate_b", "human"),
+            node("node_output", "output"),
+        ],
+        "edges": edges,
+    }
+
+
+async def _wait_gates(engine: WorkflowEngine, run_id: str, expect: int) -> dict:
+    """等 run 上挂起指定数量的闸门后返回当前 run。"""
+    cur = engine.get_run(run_id)
+    for _ in range(100):
+        cur = engine.get_run(run_id)
+        if len(cur.get("pendingHumanNodeIds") or []) >= expect:
+            break
+        await asyncio.sleep(0.05)
+    return cur
+
+
+@pytest.mark.asyncio
+async def test_engine_multi_human_gates_wait_in_parallel(_monkey_forward, monkeypatch):
+    """并行到达的两个 human 节点各自占一个槽位，不再互相顶掉（旧实现第二个直接报错）。"""
+    monkeypatch.setattr("akm.config.load_config", lambda: {"flow_human_auto_approve": False})
+    engine = WorkflowEngine(_fake_app())
+    run = await engine.start(_two_gate_workflow(), "发布")
+
+    cur = await _wait_gates(engine, run["id"], 2)
+    assert cur["status"] == "waiting_human"
+    assert cur["pendingHumanNodeIds"] == ["gate_a", "gate_b"]
+    assert cur["pendingHumanNodeId"] == "gate_a"
+    assert cur["nodeRuns"]["gate_a"]["status"] == "waiting_human"
+    assert cur["nodeRuns"]["gate_b"]["status"] == "waiting_human"
+
+    # 两个闸门同时在等时不允许猜，必须显式指定 nodeId
+    with pytest.raises(ValueError, match="必须指定 nodeId"):
+        await engine.resume(run["id"], {"action": "approve"})
+
+    # 先放行 A：run 仍在等 B，单值字段要指向剩下的那个
+    await engine.resume(run["id"], {"action": "approve", "note": "A 通过"}, node_id="gate_a")
+    mid = engine.get_run(run["id"])
+    assert mid["pendingHumanNodeIds"] == ["gate_b"]
+    assert mid["pendingHumanNodeId"] == "gate_b"
+    assert mid["nodeRuns"]["gate_b"]["status"] == "waiting_human"
+
+    # 再放行 B：两个闸门都过后交付节点照常执行
+    await engine.resume(run["id"], {"action": "approve", "note": "B 通过"}, node_id="gate_b")
+    await engine._tasks[run["id"]]
+    final = engine.get_run(run["id"])
+    assert final["status"] == "succeeded"
+    assert final["pendingHumanNodeIds"] == []
+    assert final["nodeRuns"]["gate_a"]["status"] == "succeeded"
+    assert final["nodeRuns"]["gate_b"]["status"] == "succeeded"
+    assert final["nodeRuns"]["node_output"]["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_engine_resume_unknown_node_id_rejected(_monkey_forward, monkeypatch):
+    """指定了不在等待中的 nodeId 时应报错，而不是静默放行别的闸门。"""
+    monkeypatch.setattr("akm.config.load_config", lambda: {"flow_human_auto_approve": False})
+    engine = WorkflowEngine(_fake_app())
+    run = await engine.start(_two_gate_workflow(), "发布")
+    await _wait_gates(engine, run["id"], 2)
+
+    with pytest.raises(ValueError, match="不在等待审批中"):
+        await engine.resume(run["id"], {"action": "approve"}, node_id="gate_not_exist")
+    # 报错不能有副作用：两个闸门还在等
+    cur = engine.get_run(run["id"])
+    assert cur["pendingHumanNodeIds"] == ["gate_a", "gate_b"]
+    await engine.cancel(run["id"])
+
+
+@pytest.mark.asyncio
+async def test_engine_cancel_rejects_all_human_gates(_monkey_forward, monkeypatch):
+    """cancel 必须拒掉所有挂起的闸门，而不是只唤醒第一个。"""
+    monkeypatch.setattr("akm.config.load_config", lambda: {"flow_human_auto_approve": False})
+    engine = WorkflowEngine(_fake_app())
+    run = await engine.start(_two_gate_workflow(), "发布")
+    await _wait_gates(engine, run["id"], 2)
+
+    cancelled = await engine.cancel(run["id"])
+    assert cancelled["status"] == "cancelled"
+    task = engine._tasks.get(run["id"])
+    if task is not None:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert run["nodeRuns"]["gate_a"]["status"] == "cancelled"
+    assert run["nodeRuns"]["gate_b"]["status"] == "cancelled"
+    # 槽位随任务收尾一起清空，残留 future 会让后续审批打到已结束的 run 上
+    assert not engine._human_waits.get(run["id"])
 
 
 # ── 二期：retry ─────────────────────────────────────────────────
@@ -1040,3 +1164,234 @@ async def test_engine_unreachable_output_marks_run_failed(_monkey_forward, monke
 
     assert final["nodeRuns"]["node_output"]["status"] != "succeeded"
     assert final["status"] == "failed"
+
+
+def test_cancel_cleans_run_worktrees(_isolated_db, monkeypatch, tmp_path):
+    """取消运行必须清掉 worktree 目录：子任务已 cancel，没人再认领这些目录。"""
+
+    engine = WorkflowEngine(_fake_app())
+    run_dir = tmp_path / "wt" / "run1"
+    (run_dir / "node").mkdir(parents=True)
+    run = {
+        "id": "run1",
+        "status": "running",
+        "nodeRuns": {},
+        "artifacts": {},
+        "workflowSnapshot": {"variables": {}},
+        "worktrees": {"runPath": str(run_dir), "nodePaths": {"n1": str(run_dir / "node")}},
+    }
+    flow_db.insert_run(run)
+    engine._runs["run1"] = run
+
+    import asyncio
+
+    asyncio.run(engine.cancel("run1"))
+
+    assert not run_dir.exists()
+    assert "worktrees" not in run
+
+
+def test_cancel_keeps_worktrees_when_keep_flag(_isolated_db, monkeypatch, tmp_path):
+    """keepWorktree=true 时取消也要保留目录，用户明确要留产物。"""
+    engine = WorkflowEngine(_fake_app())
+    run_dir = tmp_path / "wt" / "run2"
+    run_dir.mkdir(parents=True)
+    run = {
+        "id": "run2",
+        "status": "running",
+        "nodeRuns": {},
+        "artifacts": {},
+        "workflowSnapshot": {"variables": {"keepWorktree": True}},
+        "worktrees": {"runPath": str(run_dir), "nodePaths": {}},
+    }
+    flow_db.insert_run(run)
+    engine._runs["run2"] = run
+
+    import asyncio
+
+    asyncio.run(engine.cancel("run2"))
+
+    assert run_dir.exists()
+    assert run["worktrees"]["runPath"] == str(run_dir)
+
+
+def test_recover_stale_runs_cleans_worktrees(_isolated_db, tmp_path):
+    """服务重启后残留 running 的 run，其 worktree 目录必须一并回收。"""
+    run_dir = tmp_path / "wt" / "run3"
+    run_dir.mkdir(parents=True)
+    flow_db.insert_run(
+        {
+            "id": "run3",
+            "workflowId": "wf",
+            "status": "running",
+            "input": {"prompt": "p", "files": [], "variables": {}},
+            "nodeRuns": {},
+            "artifacts": {},
+            "totals": {},
+            "workflowSnapshot": {"variables": {}},
+            "worktrees": {"runPath": str(run_dir), "nodePaths": {}},
+        }
+    )
+
+    WorkflowEngine(_fake_app())
+
+    assert not run_dir.exists()
+    assert flow_db.get_run("run3")["status"] == "failed"
+    assert "worktrees" not in flow_db.get_run("run3")
+
+
+class _BlockingProc:
+    """永不退出的子进程替身：只用于验证取消路径会杀掉进程组。"""
+
+    def __init__(self, pid=424242):
+        self.pid = pid
+        self.returncode = None
+        self.stdout = _NeverStream()
+        self.stderr = _NeverStream()
+
+    async def wait(self):
+        await asyncio.sleep(3600)
+
+    def terminate(self):
+        raise ProcessLookupError
+
+
+class _NeverStream:
+    """readline 永不返回，模拟 CLI 卡住不出声。"""
+
+    async def readline(self):
+        await asyncio.sleep(3600)
+
+
+@pytest.mark.parametrize(
+    ("mod_path", "func_name"),
+    [
+        ("akm.flow.pi_runner", "_run_pi_cli"),
+        ("akm.flow.opencode_runner", "_run_opencode_cli"),
+        ("akm.flow.codex_runner", "_run_codex_cli"),
+    ],
+)
+async def test_cancel_kills_cli_process_group(mod_path, func_name, monkeypatch):
+    """取消运行时必须杀掉 CLI 进程组。
+
+    只 cancel 读任务不够：子进程会继续在同一个 worktree 里写文件，
+    用户以为已取消、实际仓库还在被改。
+    """
+    import importlib
+
+    runner_mod = importlib.import_module(mod_path)
+    signals: list[int] = []
+
+    async def _fake_exec(*args, **kwargs):
+        return _BlockingProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    monkeypatch.setattr(runner_mod, "_kill_process_tree", lambda proc, *a, **kw: signals.append(15))
+    monkeypatch.setattr(runner_mod, "_resolve_pi_binary", lambda: "/bin/pi", raising=False)
+    monkeypatch.setattr(runner_mod, "_resolve_node_binary", lambda: None, raising=False)
+    monkeypatch.setattr(runner_mod, "_resolve_opencode_binary", lambda: "/bin/oc", raising=False)
+    monkeypatch.setattr(runner_mod, "_resolve_codex_binary", lambda: "/bin/cx", raising=False)
+    opts = {"cwd": ".", "systemPrompt": "s", "userPrompt": "u"}
+    task = asyncio.create_task(getattr(runner_mod, func_name)(opts, 60000, None))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert signals == [15]
+
+
+def test_runs_evicts_oldest_when_over_limit(_isolated_db, monkeypatch):
+    """内存里的 run 不能只增不删：超上限时淘汰最旧的，执行中的保留。"""
+    import akm.flow.engine as fe
+
+    monkeypatch.setattr(fe, "_MAX_INMEMORY_RUNS", 3)
+    engine = WorkflowEngine(_fake_app())
+    for i in range(6):
+        rid = f"r{i}"
+        flow_db.insert_run({"id": rid, "status": "succeeded", "nodeRuns": {}, "artifacts": {}})
+        engine._runs[rid] = {"id": rid, "status": "succeeded"}
+        engine._evict_old_runs()
+
+    assert list(engine._runs) == ["r3", "r4", "r5"]
+    # 被淘汰的仍能从库里读到（只是不再常驻内存）
+    assert engine.get_run("r0")["id"] == "r0"
+
+
+def test_runs_evict_skips_running(_isolated_db, monkeypatch):
+    """执行中的 run 不能被淘汰：淘汰后引擎拿不到同一个对象，进度会丢。"""
+    import akm.flow.engine as fe
+
+    monkeypatch.setattr(fe, "_MAX_INMEMORY_RUNS", 2)
+    engine = WorkflowEngine(_fake_app())
+
+    async def _never():
+        await asyncio.sleep(3600)
+
+    async def _run():
+        engine._runs["live"] = {"id": "live", "status": "running"}
+        engine._tasks["live"] = asyncio.create_task(_never())
+        engine._runs["done1"] = {"id": "done1", "status": "succeeded"}
+        engine._runs["done2"] = {"id": "done2", "status": "succeeded"}
+        engine._evict_old_runs()
+        assert "live" in engine._runs
+        assert "done1" not in engine._runs
+        engine._tasks["live"].cancel()
+
+    asyncio.run(_run())
+
+
+def test_write_text_atomic_keeps_file_intact_on_failure(tmp_path):
+    """原子写：中途失败不能留下半截文件或临时文件，原内容保持可读。"""
+    from akm.config import write_text_atomic
+
+    work = tmp_path / "cfg"
+    work.mkdir()
+    target = work / "config.json"
+    write_text_atomic(str(target), '{"a": 1}')
+    assert target.read_text("utf-8") == '{"a": 1}'
+
+    # 用不可编码的对象触发写入中途异常，模拟磁盘写失败
+    with pytest.raises(TypeError):
+        write_text_atomic(str(target), object())  # type: ignore[arg-type]
+
+    assert target.read_text("utf-8") == '{"a": 1}'
+    assert sorted(p.name for p in work.iterdir()) == ["config.json"]
+
+
+async def test_run_pi_agent_raises_instead_of_mock(monkeypatch):
+    """pi CLI 不可用必须抛错让节点 failed，不能返回 mock 假成功。
+
+    历史实现会回退到一段「模拟开发摘要」，下游 review/output 节点据此判定
+    成功，用户拿到的却是一个没有任何改动的仓库。
+    """
+    import akm.flow.pi_runner as pr
+
+    async def _boom(opts, timeout_ms, ref):
+        raise FileNotFoundError("pi 命令不存在")
+
+    monkeypatch.setattr(pr, "_run_pi_cli", _boom)
+    logs: list[str] = []
+
+    with pytest.raises(FileNotFoundError):
+        await pr.run_pi_agent({"cwd": ".", "userPrompt": "u", "on_log": lambda m, lvl="info": logs.append(m)})
+
+    assert not hasattr(pr, "_run_pi_mock")
+    assert not any("mock" in line.lower() for line in logs)
+
+
+def test_write_text_atomic_preserves_existing_mode(tmp_path):
+    """原子写要沿用原文件权限：0600 的配置不能被放宽成 0644。"""
+    import os as os_mod
+
+    from akm.config import write_text_atomic
+
+    work = tmp_path / "cfg"
+    work.mkdir()
+    target = work / "config.json"
+    write_text_atomic(str(target), "{}")
+    os_mod.chmod(target, 0o600)
+
+    write_text_atomic(str(target), '{"b": 2}')
+
+    assert target.read_text("utf-8") == '{"b": 2}'
+    assert os_mod.stat(target).st_mode & 0o777 == 0o600

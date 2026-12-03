@@ -532,7 +532,8 @@ async def forward_request(
                 err_msg = selection_skip_reason
                 status_code = 429
             else:
-                err_msg = _diagnose_no_key(model, tried_aliases)
+                # 诊断要开连接查 keys 表，不能在事件循环里同步做
+                err_msg = await asyncio.to_thread(_diagnose_no_key, model, tried_aliases)
                 status_code = 502 if tried_aliases else 503
             # select_key 本地合成状态码（无真实 Key）不进入 attempts，与 exhausted 同理
             await _emit_on_response_meta({
@@ -893,11 +894,12 @@ async def forward_request(
                 )
                 last_error = f"{resp.status_code} (key: {key['alias']})"
                 if action == "block":
+                    # 状态落库是同步 SQLite 写，丢线程池避免阻塞事件循环
                     if resp.status_code == 429:
-                        mark_rate_limited(key["alias"])
+                        await asyncio.to_thread(mark_rate_limited, key["alias"])
                         new_status = "rate_limited"
                     else:
-                        set_status(key["alias"], "disabled")
+                        await asyncio.to_thread(set_status, key["alias"], "disabled")
                         new_status = "disabled"
                     # 自动降级留痕：写 error.log + keys.log 审计，避免“无痕禁用”
                     # 让用户误以为 Key 莫名失效。禁用依据是本次上游状态码，

@@ -1,5 +1,7 @@
 """Key 池管理：加密存储、CRUD、状态管理、选择逻辑"""
 
+import sqlite3
+import threading
 import time
 import asyncio
 import json
@@ -257,7 +259,9 @@ def add_key(
             (alias, provider, enc_key, base_url, models, normalized_provider_models, auth_header, priority),
         )
         conn.commit()
-    except Exception:
+    except sqlite3.IntegrityError:
+        # 只有主键冲突才是「别名已存在」；锁超时、加密失败等要原样抛出去，
+        # 否则用户会被「别名已存在」误导而对着一模一样的名字反复试。
         raise ValueError(f"Key 别名 '{alias}' 已存在") from None
     finally:
         conn.close()
@@ -275,7 +279,13 @@ def get_key(alias: str) -> dict | None:
     if row is None:
         return None
     d = dict(row)
-    d["api_key"] = _decrypt(d["api_key"])
+    try:
+        d["api_key"] = _decrypt(d["api_key"])
+    except InvalidToken as exc:
+        # 单条密文坏了（主密钥换过/文件被改）不该让整个 Key 列表 500，
+        # 标出该条由前端提示重新录入，其它 Key 照常可用。
+        d["api_key"] = ""
+        d["key_error"] = f"密文解密失败：{exc}"
     d["provider_models"] = _provider_models_list(d.get("provider_models"))
     d["model_list"] = key_model_list(d)
     return d
@@ -301,7 +311,12 @@ def list_keys(provider: str | None = None) -> list[dict]:
     result = []
     for row in rows:
         d = dict(row)
-        d["api_key"] = _decrypt(d["api_key"])
+        try:
+            d["api_key"] = _decrypt(d["api_key"])
+        except InvalidToken as exc:
+            # 一条坏密文不能让整个列表失败，其余 Key 必须照常可用
+            d["api_key"] = ""
+            d["key_error"] = f"密文解密失败：{exc}"
         d["provider_models"] = _provider_models_list(d.get("provider_models"))
         d["model_list"] = key_model_list(d)
         result.append(d)
@@ -395,6 +410,56 @@ def set_provider_models(alias: str, provider_models) -> None:
         conn.close()
 
 
+def update_key_fields(
+    alias: str,
+    *,
+    provider: str | None = None,
+    base_url: str | None = None,
+    auth_header: str | None = None,
+    models: str | None = None,
+    priority: int | None = None,
+    provider_models=None,
+    api_key: str | None = None,
+) -> None:
+    """一次事务内更新多个字段，避免中途失败留下半更新配置。
+
+    管理台的 PATCH 原先串行调 6 个 set_*，每个都自己开连接提交；第 3 个失败时
+    前两个已落库且无法回滚，用户看到的是「改了一半」。这里拼成单条 UPDATE，
+    要么全成要么全不成。传 None 表示该字段不改（api_key 用空串区分不了，故用 None）。
+    """
+    sets: list[str] = []
+    params: list = []
+    if provider is not None:
+        sets.append("provider = ?")
+        params.append(provider)
+    if base_url is not None:
+        sets.append("base_url = ?")
+        params.append(base_url)
+    if auth_header is not None:
+        sets.append("auth_header = ?")
+        params.append(auth_header)
+    if models is not None:
+        sets.append("models = ?")
+        params.append(_normalize_csv_models(models))
+    if priority is not None:
+        sets.append("priority = ?")
+        params.append(priority)
+    if provider_models is not None:
+        sets.append("provider_models = ?")
+        params.append(_normalize_provider_models(provider_models))
+    if api_key is not None:
+        sets.append("api_key = ?")
+        params.append(_encrypt(api_key))
+    if not sets:
+        return
+    params.append(alias)
+    conn = get_connection()
+    try:
+        conn.execute(f"UPDATE keys SET {', '.join(sets)} WHERE alias = ?", params)
+        conn.commit()
+    finally:
+        conn.close()
+
 def set_api_key(alias: str, api_key: str) -> None:
     """修改指定 key 的 API key 值"""
     enc_key = _encrypt(api_key)
@@ -464,12 +529,16 @@ def set_status(alias: str, status: str) -> None:
 
 # 限流冷却记录：{alias: 冷却截止时间戳}
 _rate_limit_timers: dict[str, float] = {}
-
+# 这张表同时被事件循环线程（mark_rate_limited）和线程池（pick_key→clear_expired）
+# 读写，一边迭代一边删除会抛 RuntimeError，必须加锁。
+_rate_limit_lock = threading.Lock()
 
 def mark_rate_limited(alias: str) -> None:
     """标记 key 为限流状态，60 秒后自动恢复"""
     set_status(alias, "rate_limited")
-    _rate_limit_timers[alias] = time.time() + max(1, int(load_config().get("rate_limit_cooldown_sec", 60) or 60))
+    deadline = time.time() + max(1, int(load_config().get("rate_limit_cooldown_sec", 60) or 60))
+    with _rate_limit_lock:
+        _rate_limit_timers[alias] = deadline
 
 
 def clear_expired_rate_limits() -> None:
@@ -480,14 +549,14 @@ def clear_expired_rate_limits() -> None:
     """
     now = time.time()
 
-    # 1. 检查内存中的计时器
-    expired = [
-        alias for alias, deadline in _rate_limit_timers.items()
-        if now >= deadline
-    ]
+    # 1. 检查内存中的计时器（锁内摘除，避免与 mark_rate_limited 并发改同一 dict）
+    with _rate_limit_lock:
+        expired = [alias for alias, deadline in _rate_limit_timers.items() if now >= deadline]
+        # 顺手从字典摘掉，否则过期的 alias 会永远留在内存里、每轮重复 set_status
+        for alias in expired:
+            del _rate_limit_timers[alias]
     for alias in expired:
         set_status(alias, "active")
-        del _rate_limit_timers[alias]
 
     # 2. 检查数据库中 rate_limited 但内存无记录的 key（重启后场景）
     conn = get_connection()
@@ -497,9 +566,11 @@ def clear_expired_rate_limits() -> None:
         ).fetchall()
     finally:
         conn.close()
+    with _rate_limit_lock:
+        still_cooling = set(_rate_limit_timers)
     for row in rows:
         alias = row["alias"]
-        if alias not in _rate_limit_timers:
+        if alias not in still_cooling:
             # 内存中无记录，说明是旧数据或重启后残留，安全恢复为 active
             set_status(alias, "active")
 

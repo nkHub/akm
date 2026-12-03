@@ -30,6 +30,7 @@ import click
 import httpx
 
 from akm.config import load_config
+from akm.config import write_text_atomic
 
 DEFAULT_LEARN_KEYWORDS = ("AKM入库",)
 
@@ -110,7 +111,8 @@ def _save_pending_records(pending_path: Path, records: dict[str, dict]) -> None:
         normalized_key = str(key or "").strip()
         if normalized_key and isinstance(value, dict):
             normalized[normalized_key] = value
-    pending_path.write_text(json.dumps(normalized, ensure_ascii=False, indent=2), "utf-8")
+    # Codex / Claude 两个 hook 会并发写同一份 pending，非原子写会丢记录
+    write_text_atomic(str(pending_path), json.dumps(normalized, ensure_ascii=False, indent=2))
 
 
 def _pending_record_key(source: str, session_id: str) -> str:

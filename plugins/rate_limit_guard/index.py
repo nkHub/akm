@@ -17,11 +17,17 @@ class Plugin(PluginBase):
     """按全局 / 模型 / 用户维度限制请求速率与并发。"""
 
     async def on_load(self):
-        """初始化进程内计数桶。"""
+        """初始化进程内计数桶；热重载时沿用既有计数。"""
+        # 热重载会重建模块与实例，只有挂在 app.state 上的对象能跨重载存活；
+        # 无 app 时（单测直接实例化）退化为实例内计数。
+        shared = getattr(getattr(self.app, "state", None), "__dict__", None)
+        if shared is None:
+            shared = self.__dict__
+        store = shared.setdefault("rate_limit_guard.counters", {})
         # (scope_key, window_name, window_id) -> count
-        self._windows: dict[tuple[str, str, int], int] = {}
+        self._windows: dict[tuple[str, str, int], int] = store.setdefault("windows", {})
         # scope_key -> in-flight count
-        self._inflight: dict[str, int] = {}
+        self._inflight: dict[str, int] = store.setdefault("inflight", {})
 
     def _settings(self) -> dict:
         """读取最新配置。"""
@@ -57,12 +63,15 @@ class Plugin(PluginBase):
         now = int(time.time())
         minute_cutoff = (now // 60) - 2
         hour_cutoff = (now // 3600) - 2
-        self._windows = {
+        kept = {
             key: value
             for key, value in self._windows.items()
             if (key[1] == "minute" and key[2] >= minute_cutoff)
             or (key[1] == "hour" and key[2] >= hour_cutoff)
         }
+        # 原地更新：_windows 可能被 app.state 共享，重新赋值会切断共享引用
+        self._windows.clear()
+        self._windows.update(kept)
 
     def _window_count(self, scope_key: str, name: str, window_seconds: int) -> int:
         """返回当前固定窗口计数。"""

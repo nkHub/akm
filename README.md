@@ -2,9 +2,9 @@
 
 本地 AI API Key 管理代理服务。集中管理多个 AI 供应商的 API Key，自动根据优先级选择可用 Key，支持故障切换、请求代理转发及完整审计日志。
 
-当前版本 **v0.1.57**：费用估算接入 models.dev 目录、Agent 工作区读写工具对齐参考实现并修复四个回归、工具按需加载网关（文件工具改为折叠，联网与图片保留直连）、Agent 接入 Skill（索引常驻 + `akm_load_skill` 按需取正文）与 MCP 代理工具（`akm_load_mcp`）、敏感目录整体拦截与 MCP 会话/缓存修复，以及审计聚合索引与连接归还保护等一批性能与工程化收敛；并按使用方要求移除 agent-chat 的鉴权 / 工具开关 / seatbelt 沙箱与敏感文件名单（`/v1/agent` 与写、shell、git、MCP 工具无条件放行），同时修复 >1MB 图片上传被 Starlette multipart 1MB 上限拒绝的问题。详细变更见 [docs/logs.md](docs/logs.md)。
+当前版本 **v0.1.57**：费用估算接入 models.dev 目录，Agent 补齐工具按需加载网关、Skill 与 MCP 代理工具，并按使用方要求移除 agent-chat 的鉴权、工具开关与沙箱限制。详细变更见 [docs/logs.md](docs/logs.md)。
 
-版本变更历史见 [docs/logs.md](docs/logs.md)；版本号与打包规范见 [docs/release-guide.md](docs/release-guide.md)。
+版本变更历史见 [docs/logs.md](docs/logs.md)；版本号与打包规范见 [docs/release-guide.md](docs/release-guide.md)；已知待完善项与推进顺序见 [docs/audit/2026-06-30-backlog.md](docs/audit/2026-06-30-backlog.md)。
 
 macOS 构建在资源后处理完成后使用稳定签名身份重新签名并校验，校验失败时阻止生成发布包；没有可用身份时回退 ad-hoc 并打印告警。该自签身份不等同于 Developer ID 签名或 Apple 公证。
 
@@ -704,3 +704,14 @@ Key 编辑表单支持自定义认证头模板，`{api_key}` 占位符会被替�
 - Fernet 加密（Key 存储）
 - rumps（macOS 菜单栏）
 - Tailwind CSS / marked.js（Web UI）
+
+## 仓库目录说明
+
+除主代码 `akm/`、`plugins/`、`tests/`、`docs/` 外，以下目录也随仓库维护：
+
+| 路径 | 内容 |
+|---|---|
+| `demo/agent-demo.html` | Agent 事件流的单页演示，纯静态、不参与打包，用来核对 SSE 事件渲染 |
+| `skills/` | 随仓库分发的 Agent Skill（`akm-image-local`、`markdown-kb-auto-sync`），每目录一份 `SKILL.md`；由 `agent_skills_dir` 指向的目录另存用户自己的 skill |
+| `docs/superpowers/{plans,specs}/` | 历史设计与实施计划快照（plugin system、models.dev 定价同步、markdown_kb 融合等），只作追溯用，不代表当前实现 |
+| `.claude/hooks/`、`.codex/hooks/` | Claude Code / Codex 的 hook 脚本（`markdown_kb` 自动同步、`pre_compact`、`stop`、`user_prompt_submit`），由各自的 `settings.json` / `hooks.json` 调用，与 AKM 运行时无关 |

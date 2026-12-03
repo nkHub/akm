@@ -114,10 +114,14 @@ class AuditLogQueue:
         self._stopped = False
         self._worker_task = asyncio.create_task(self._worker_loop())
 
-    async def stop(self) -> None:
-        """停止 worker，并尽量等待队列中已提交任务完成。"""
+    async def stop(self, timeout: float = 5.0) -> None:
+        """停止 worker，并尽量在超时内等队列中已提交任务完成。"""
         self._stopped = True
-        await self._queue.join()
+        try:
+            # worker 卡在写库上时 join 会永不返回，关停必须有上限
+            await asyncio.wait_for(self._queue.join(), timeout=timeout)
+        except asyncio.TimeoutError:
+            logger.warning(f"审计队列关停超时（{timeout}s），丢弃 {self._queue.qsize()} 条待写日志")
         if self._worker_task is not None:
             self._worker_task.cancel()
             try:
@@ -129,14 +133,20 @@ class AuditLogQueue:
     async def submit(self, data: dict) -> bool:
         """提交一条日志；满载时直接丢弃并返回 False。"""
         if self._stopped:
-            self.dropped_count += 1
+            self._note_dropped("队列已停止")
             return False
         try:
             self._queue.put_nowait(dict(data))
             return True
         except asyncio.QueueFull:
-            self.dropped_count += 1
+            self._note_dropped("队列已满")
             return False
+
+    def _note_dropped(self, reason: str) -> None:
+        """记录丢弃：首次与每 100 条打一条日志，避免刷屏又不至于无声。"""
+        self.dropped_count += 1
+        if self.dropped_count == 1 or self.dropped_count % 100 == 0:
+            logger.warning(f"审计日志丢弃（{reason}）：累计 {self.dropped_count} 条")
 
     async def _worker_loop(self) -> None:
         """持续消费队列，顺序写库，减少并发写 SQLite 的冲突。"""

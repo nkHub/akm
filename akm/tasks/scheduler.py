@@ -32,6 +32,12 @@ logger = logging.getLogger("akm.tasks.scheduler")
 _DEFAULT_SCAN_INTERVAL_SEC = 5
 _MIN_SCAN_INTERVAL_SEC = 5
 
+# 单个任务的执行上限（秒）：超时按失败处理并推进下一次排期，避免一个卡死的
+# agent_call 把整轮扫描（连同其它任务和 last_run_at 更新）一起拖住
+_DEFAULT_TASK_TIMEOUT_SEC = 1800
+# 一轮扫描里最多同时跑几个到期任务：避免一波集中到期同时打满上游
+_MAX_CONCURRENT_TASKS = 3
+
 
 def _default_agent_model() -> str:
     """为 agent_call 任务挑选一个默认模型。
@@ -61,6 +67,7 @@ class TaskScheduler:
         """初始化调度器，绑定 app 实例。"""
         self.app = app
         self._scan_interval = _DEFAULT_SCAN_INTERVAL_SEC
+        self._task_timeout = _DEFAULT_TASK_TIMEOUT_SEC
         self._task: asyncio.Task | None = None
 
     async def start(self) -> None:
@@ -81,12 +88,15 @@ class TaskScheduler:
         """后台主循环：周期扫描到期任务并执行。"""
         while True:
             try:
+                cfg = load_config()
                 # 从配置读取扫描间隔（可选配置项，默认 5 秒，最小 5 秒）
                 configured = int(
-                    load_config().get("task_check_interval_sec", _DEFAULT_SCAN_INTERVAL_SEC)
+                    cfg.get("task_check_interval_sec", _DEFAULT_SCAN_INTERVAL_SEC)
                     or _DEFAULT_SCAN_INTERVAL_SEC
                 )
                 self._scan_interval = max(_MIN_SCAN_INTERVAL_SEC, configured)
+                # 单任务超时也每轮热读：<=0 表示不限时（沿用显式关闭的语义）
+                self._task_timeout = int(cfg.get("task_run_timeout_sec", _DEFAULT_TASK_TIMEOUT_SEC) or 0)
                 await asyncio.sleep(self._scan_interval)
                 await self._check_due_tasks()
             except asyncio.CancelledError:
@@ -96,17 +106,42 @@ class TaskScheduler:
                 logger.exception("[TaskScheduler] 扫描任务时发生异常")
 
     async def _check_due_tasks(self) -> None:
-        """扫描启用中的任务，对到期任务逐个执行。"""
+        """扫描启用中的任务，并发执行到期的那些。
+
+        旧实现逐个 await：一个跑十几分钟的 agent_call 会把同批其它任务全部堵在
+        后面，连它们的 last_run_at 都推不动。现在到期任务并发跑，彼此之间只有
+        信号量限流，互不阻塞。
+        """
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         # 任务表读取是同步 SQLite IO，丢到线程池避免阻塞后台调度循环
         all_tasks = await asyncio.to_thread(list_tasks, enabled_only=True)
+        due = []
         for task in all_tasks:
             next_run = task.get("next_run_at", "")
             # 到期判断：next_run_at 为空或早于等于当前时间
             if next_run and next_run > now_str:
                 continue
+            due.append(task)
+        if not due:
+            return
+        sem = asyncio.Semaphore(_MAX_CONCURRENT_TASKS)
+        await asyncio.gather(*[self._run_due_task(task, sem) for task in due])
+
+    async def _run_due_task(self, task: dict, sem: asyncio.Semaphore) -> None:
+        """执行单个到期任务：限并发 + 超时，无论成败都推进下一次排期。"""
+        async with sem:
             try:
-                await self._execute_task(task)
+                if self._task_timeout > 0:
+                    await asyncio.wait_for(self._execute_task(task), timeout=self._task_timeout)
+                else:
+                    await self._execute_task(task)
+            except asyncio.TimeoutError:
+                # 超时按失败处理：只记日志不重试，避免卡死任务无限拖住调度器
+                logger.warning(
+                    "[TaskScheduler] 任务执行超时（>%s 秒），已中断: %s",
+                    self._task_timeout,
+                    task.get("id"),
+                )
             except Exception:
                 # 单个任务执行失败不影响其它任务与后台循环
                 logger.exception("[TaskScheduler] 任务执行失败: %s", task.get("id"))

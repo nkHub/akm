@@ -1631,6 +1631,63 @@ async def test_tool_policy_guard_blocks_denied_tool_and_dangerous_continuation()
 
 
 @pytest.mark.asyncio
+async def test_run_hook_times_out_blocking_plugin(monkeypatch):
+    """hook 超时只放弃本次插件调用，不能把整条代理链路一起卡死。"""
+    import akm.plugins.plugin_manager as pm
+
+    monkeypatch.setattr(pm, "_HOOK_TIMEOUT_SEC", 0.05)
+
+    class SlowPlugin(PluginBase):
+        async def on_request(self, ctx):
+            await asyncio.sleep(5)
+
+    plugin = SlowPlugin()
+    plugin.name = "slow_plugin"
+    plugin.enabled = True
+    plugin.runtime_ready = True
+    plugin.meta = PluginMeta(
+        name="slow_plugin", version="1.0.0", hooks={"on_request": True}
+    )
+    manager = PluginManager()
+    manager.plugins[plugin.name] = plugin
+    manager._plugin_metas[plugin.name] = plugin.meta
+
+    ctx = _ctx({"model": "test"})
+    await asyncio.wait_for(manager.run_hook("on_request", ctx), timeout=2)
+
+    # 普通插件超时按「跳过自己」处理，不替它阻断请求
+    assert ctx.is_block is False
+
+
+@pytest.mark.asyncio
+async def test_run_hook_fails_closed_for_security_plugin():
+    """安全策略插件抛错等于策略未知，必须 fail-closed 拦截而不是放行。"""
+
+    class BrokenGuard(PluginBase):
+        async def on_request(self, ctx):
+            raise RuntimeError("策略内部错误")
+
+    plugin = BrokenGuard()
+    plugin.name = "broken_guard"
+    plugin.enabled = True
+    plugin.runtime_ready = True
+    plugin.meta = PluginMeta(
+        name="broken_guard",
+        version="1.0.0",
+        hooks={"on_request": True},
+        fail_closed=True,
+    )
+    manager = PluginManager()
+    manager.plugins[plugin.name] = plugin
+    manager._plugin_metas[plugin.name] = plugin.meta
+
+    ctx = _ctx({"model": "test"})
+    await manager.run_hook("on_request", ctx)
+
+    assert ctx.is_block is True
+    assert "broken_guard" in ctx.action["error"]
+
+@pytest.mark.asyncio
 async def test_response_schema_guard_blocks_invalid_declared_json_schema():
     """声明 required/type 的 JSON Schema 时，非法模型输出必须被协议兼容错误替换。"""
     plugin = ResponseSchemaGuard()

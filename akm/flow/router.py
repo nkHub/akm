@@ -211,7 +211,7 @@ async def resume_run(run_id: str, request: Request):
     if not isinstance(body, dict):
         return JSONResponse({"detail": "请求体必须是 JSON 对象"}, status_code=400)
     try:
-        run = await _engine(request).resume(run_id, body)
+        run = await _engine(request).resume(run_id, body, node_id=body.get("nodeId") or None)
     except ValueError as exc:
         return JSONResponse({"detail": str(exc)}, status_code=409)
     if run is None:
@@ -238,7 +238,8 @@ async def run_events(run_id: str, request: Request):
                 return
             # 等待人工审批时重发 human_wait
             if run.get("status") == "waiting_human":
-                yield f"event: human_wait\ndata: {json.dumps({'type': 'human_wait', 'runId': run_id, 'nodeId': run.get('pendingHumanNodeId', ''), 'message': '等待人工审批'}, ensure_ascii=False)}\n\n"
+                # 同 run 可能有多个闸门在等，nodeIds 一并给前端，nodeId 只作兼容取最早那个
+                yield f"event: human_wait\ndata: {json.dumps({'type': 'human_wait', 'runId': run_id, 'nodeId': run.get('pendingHumanNodeId', ''), 'nodeIds': run.get('pendingHumanNodeIds') or [], 'message': '等待人工审批'}, ensure_ascii=False)}\n\n"
             # 转发引擎事件
             while True:
                 try:

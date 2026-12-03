@@ -5,6 +5,7 @@
 - agent_loop.py：多轮编排，循环调用 LLM → 解析 tool_calls → 执行工具 → 回传结果
 """
 
+import asyncio
 import json
 import inspect
 import logging
@@ -161,6 +162,16 @@ _GATEWAY_PINNED_TOOLS: frozenset[str] = frozenset({
     "akm_load_mcp",
 })
 
+#: 未声明 ``max_result_chars`` 的工具的兜底结果上限（字符）。工具结果会原样进
+#: messages 并在后续每轮重复计费，没有兜底上限时单个工具吐 1MB 就能把上下文吃穿。
+#: 取 200k（≈50k token）只拦异常大的输出，正常工作流里的结果撞不到这条线。
+_DEFAULT_MAX_RESULT_CHARS: int = 200_000
+
+#: 上下文摘要请求的输入上限（字符）。摘要要把旧历史整体序列化后发给上游，超长时
+#: 必然 400，然后降级丢掉**全部**旧历史；有了上限就只摘要装得下的部分，
+#: 至少能保住最近这段。120k ≈ 30k token，对摘要这种一次性调用已经足够宽裕。
+_SUMMARY_INPUT_MAX_CHARS: int = 120_000
+
 #: 折叠生效时追加给模型的系统指引。不写这段，模型看到工具清单里没有某个能力，
 #: 会直接回答「我做不到」，而不是先去 akm_list_tools 查一次。
 _TOOL_GATEWAY_GUIDE = """
@@ -174,6 +185,18 @@ _TOOL_GATEWAY_GUIDE = """
 
 不要因为工具没有直接出现就回答「做不到」，也不要用 shell / 写文件去绕过本来存在的工具。
 """
+
+
+def _tool_exec_timeout_sec() -> float:
+    """单次工具执行超时秒数；0 表示不限制。
+
+    每次现读配置，避免改了设置要重启进程才生效（与 _effective_max_turns 同口径）。
+    """
+    try:
+        value = int(load_config().get("agent_tool_exec_timeout_sec", 300) or 0)
+    except (TypeError, ValueError):
+        return 300.0
+    return float(max(0, value))
 
 
 def _inject_tool_gateway_guide(working_messages: list[dict]) -> None:
@@ -371,16 +394,23 @@ class ToolRegistry:
             return self._clip_result(name, str(result))
 
     def _clip_result(self, name: str, text: str) -> str:
-        """按工具声明的结果预算裁剪超长输出（``max_result_chars=0`` 表示不限制）。
+        """按工具声明的结果预算裁剪超长输出；未声明时用兜底上限。
 
         为什么需要：工具结果会原样进 messages 并在后续每一轮重复计费，单个工具
         吐 1MB 就能把上下文预算吃穿。裁剪保留首尾、中间省略，并显式标注「被截断」，
-        避免模型误以为拿到了完整内容。结构化结果（akm_render 的 layout JSON）
-        不声明预算，因此不会被裁断成非法 JSON。
+        避免模型误以为拿到了完整内容。
+
+        ``max_result_chars=0``（未声明）不再等于「不限制」，而是回落到
+        ``_DEFAULT_MAX_RESULT_CHARS``：全库 45 个工具里只有 7 个声明了预算，
+        ``akm_call_tool`` / ``tavily_search`` 这类透传外部输出的工具此前完全没有
+        上限。需要「绝对不许截断」的工具（如 ``akm_render`` 的 layout JSON，
+        截断会产生非法 JSON）必须显式声明一个足够大的预算，而不是靠 0。
         """
         definition = self.get_definition(name)
         budget = getattr(definition, "max_result_chars", 0) if definition else 0
-        if not budget or len(text) <= budget:
+        if not budget:
+            budget = _DEFAULT_MAX_RESULT_CHARS
+        if len(text) <= budget:
             return text
         head = budget // 2
         tail = budget - head
@@ -944,28 +974,24 @@ class AgentLoop:
         self._http_client = http_client
         self._plugin_manager = plugin_manager
         self._tool_registry = tool_registry or ToolRegistry.instance()
-        # 构造期读一次作为实例默认值；真正生效的轮次上限在每次请求开始时用
-        # _effective_max_turns() 实时读取配置，这样界面上改了 agent_max_turns
-        # 下一次请求就生效，不必重启服务（与 max_context_tokens 等构造期缓存项不同，
-        # 轮次上限改完不生效会让人以为配置没写对）。
+        # 构造期先读一次给出默认值；每次请求开始时 _refresh_tunables() 会重读，
+        # 界面上改这些旋钮下一次请求就生效，不必重启服务（改完不生效会让人以为
+        # 配置没写对）。
         self._max_turns = self._effective_max_turns()
-        self._max_context_tokens = max(
-             0, int(load_config().get("agent_max_context_tokens", 272000) or 272000)
-        )
-        self._keep_recent_messages = max(
-            2, int(load_config().get("agent_keep_recent_messages", 10) or 10)
-        )
+        self._refresh_tunables()
+        self._audit_submitter = audit_submitter
+
+    def _refresh_tunables(self) -> None:
+        """每轮请求重新读取可调参数，避免整进程只认启动那一刻的配置。"""
+        cfg = load_config()
+        self._max_context_tokens = max(0, int(cfg.get("agent_max_context_tokens", 272000) or 272000))
+        self._keep_recent_messages = max(2, int(cfg.get("agent_keep_recent_messages", 10) or 10))
         self._context_warning_ratio = max(
-            0.0, min(1.0, float(load_config().get("agent_context_warning_ratio", 0.8) or 0.8))
+            0.0, min(1.0, float(cfg.get("agent_context_warning_ratio", 0.8) or 0.8))
         )
         # 自愈重试：工具调用失败后允许强制模型修正参数再试的最大轮次（0 关闭）
-        self._tool_retry_max = max(
-            0, int(load_config().get("agent_tool_retry_max_retries", 1) or 0)
-        )
-        self._max_tool_calls = max(
-            1, int(load_config().get("agent_max_tool_calls", 30) or 30)
-        )
-        self._audit_submitter = audit_submitter
+        self._tool_retry_max = max(0, int(cfg.get("agent_tool_retry_max_retries", 1) or 0))
+        self._max_tool_calls = max(1, int(cfg.get("agent_max_tool_calls", 30) or 30))
 
     async def _try_audit(
         self,
@@ -1180,8 +1206,38 @@ class AgentLoop:
         """
         from akm.proxy import forward_request
 
-        # 把历史序列化成易读的对话回放，交给模型总结
-        history = json.dumps(messages, ensure_ascii=False, default=str)
+        # 把历史序列化成易读的对话回放，交给模型总结。
+        # 输入必须有上限：整段历史直接发上游，超长时必然 400，随后降级丢掉**全部**
+        # 旧历史。这里从最新往前装箱，只摘要装得下的部分——宁可少摘要几条，也不要
+        # 一次 400 把整段历史全丢掉。
+        parts: list[str] = []
+        used = 0
+        for msg in reversed(messages):
+            chunk = json.dumps(msg, ensure_ascii=False, default=str)
+            if used + len(chunk) > _SUMMARY_INPUT_MAX_CHARS:
+                break
+            parts.append(chunk)
+            used += len(chunk)
+        if parts:
+            parts.reverse()
+            history = "[" + ",".join(parts) + "]"
+            skipped = len(messages) - len(parts)
+            if skipped:
+                logger.info(
+                    "[AgentLoop] 摘要输入超限，只摘要最近 %d 条（跳过更早 %d 条）",
+                    len(parts),
+                    skipped,
+                )
+        else:
+            # 连最新一条都装不下：截断它的序列化文本，至少给出开头部分，
+            # 比发一个空历史（模型只会回一句废话）更有用。
+            history = json.dumps(messages[-1], ensure_ascii=False, default=str)[
+                :_SUMMARY_INPUT_MAX_CHARS
+            ]
+            logger.info(
+                "[AgentLoop] 单条消息即超过摘要输入上限，已截断后摘要（原始 %d 条历史）",
+                len(messages),
+            )
         prompt = (
             "下面是一段多轮对话历史，请用简洁的中文要点总结其中已发生的关键内容："
             "用户的核心诉求、已完成的工具调用及其结果、已经得出的结论。"
@@ -1724,7 +1780,20 @@ class AgentLoop:
             if gateway_tools
             else None
         )
+        timeout = _tool_exec_timeout_sec()
         try:
+            if timeout > 0:
+                try:
+                    return await asyncio.wait_for(
+                        self._tool_registry.execute(tc_name, tc_args), timeout=timeout
+                    )
+                except asyncio.TimeoutError:
+                    # 工具里可能挂着 MCP 子进程或网络请求，不设上限时用户点「停止」
+                    # 也停不下来；超时转成可读错误，交给自愈重试去纠正。
+                    return json.dumps(
+                        {"error": f"工具 {tc_name} 执行超时（{timeout} 秒），已放弃本次调用"},
+                        ensure_ascii=False,
+                    )
             return await self._tool_registry.execute(tc_name, tc_args)
         finally:
             if gateway_token is not None:
@@ -1779,6 +1848,8 @@ class AgentLoop:
         """
         from akm.proxy import forward_request
 
+        # 每轮开头重读可调参数：改配置/界面上的阈值不用重启进程
+        self._refresh_tunables()
         _max_turns = max_turns if max_turns > 0 else self._effective_max_turns()
 
         # 准备 messages，如有 instructions 则注入为 system 消息
@@ -1966,17 +2037,23 @@ class AgentLoop:
             # 客户端工具被调用时记录本次等待的调用（tool_call_id/name/arguments），
             # 非 None 表示中断编排、把调用交回客户端执行
             client_tool_data: dict | None = None
+            # 工具调用次数触顶：本轮立即收尾，不再继续请求上游
+            over_limit = False
             for tc in tool_calls:
                 tc_id = tc["id"]
                 tc_name = tc["name"]
+                args_error = ""
                 try:
                     tc_args = (
                         json.loads(tc["arguments"])
                         if isinstance(tc["arguments"], str)
                         else tc["arguments"]
                     )
-                except (json.JSONDecodeError, TypeError):
+                except (json.JSONDecodeError, TypeError) as exc:
+                    # 解析失败不能退化成 {} 去执行：那会让 write/edit 用空路径等
+                    # 默认参数空跑，产出难以定位的副作用。直接回错误让模型重发。
                     tc_args = {}
+                    args_error = f"工具参数不是合法 JSON：{exc}"
 
                 assistant_msg["tool_calls"].append({
                     "id": tc_id,
@@ -1987,11 +2064,22 @@ class AgentLoop:
                     },
                 })
 
-                if tool_call_count >= self._max_tool_calls:
+                if args_error:
+                    tool_result = json.dumps({"error": args_error}, ensure_ascii=False)
+                elif tool_call_count >= self._max_tool_calls:
+                    # 超限时立即停止本轮，不再继续打上游直到 max_turns
                     tool_result = json.dumps(
-                        {"error": f"工具调用次数超过本次请求上限 ({self._max_tool_calls})"},
+                        {"error": f"工具调用次数超过本次请求上限 ({self._max_tool_calls})，已终止本轮"},
                         ensure_ascii=False,
                     )
+                    tool_results.append({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": tool_result,
+                    })
+                    tool_error_text = tool_error_text or self._tool_error_text(tool_result)
+                    over_limit = True
+                    break
                 elif tc_name not in allowed_tool_names:
                     tool_call_count += 1
                     if folded_tool_names and tc_name in folded_tool_names:
@@ -2101,11 +2189,36 @@ class AgentLoop:
 
                 # 已触发 akm_ask_user / 客户端工具：不再执行本轮的其余工具调用
                 if ask_user_data is not None or client_tool_data is not None:
+                    # assistant 消息里已带上本轮全部 tool_calls，但只为已执行的写了 tool
+                    # 消息；缺配对时客户端续跑会被上游 400（tool_calls 必须紧跟 tool）。
+                    executed = {r["tool_call_id"] for r in tool_results}
+                    for tc_rest in tool_calls:
+                        if tc_rest["id"] not in executed:
+                            tool_results.append({
+                                "role": "tool",
+                                "tool_call_id": tc_rest["id"],
+                                "content": json.dumps(
+                                    {"error": "本轮编排已中断，该工具未执行"},
+                                    ensure_ascii=False,
+                                ),
+                            })
                     break
 
             # assistant 消息中包含所有 tool_calls，tool 结果紧跟其后
             working_messages.append(assistant_msg)
             working_messages.extend(tool_results)
+
+            # 工具调用触顶：直接把当前结果交回调用方，不再继续请求上游
+            if over_limit:
+                logger.info("[AgentLoop] 工具调用次数触顶（turn=%d），终止本轮", turn)
+                return AgentResult(
+                    ok=True,
+                    final_message={"role": "assistant", "content": ""},
+                    messages=working_messages,
+                    turns=turn,
+                    usage=total_usage,
+                    compacted=compacted_count,
+                )
 
             # 客户端工具：中断编排并返回，等待客户端本地执行后把 tool 结果追加入
             # messages 再重新请求以继续。返回的 messages 已含本轮 assistant
@@ -2244,6 +2357,8 @@ class AgentLoop:
         """
         from akm.proxy import forward_request
 
+        # 与非流式路径同口径：每轮开头重读可调参数
+        self._refresh_tunables()
         _max_turns = max_turns if max_turns > 0 else self._effective_max_turns()
 
         # 工具模式开启时补上渲染指引：不写这段模型不会主动调 akm_render
@@ -2672,6 +2787,18 @@ class AgentLoop:
 
                 # 已触发 akm_ask_user / 客户端工具：不再执行本轮的其余工具调用
                 if ask_user_data is not None or client_tool_data is not None:
+                    # 同非流式路径：补齐未执行 tool_calls 的 tool 消息，否则续跑被上游 400
+                    executed = {m["tool_call_id"] for m in tool_result_msgs}
+                    for tc_rest in tool_calls:
+                        if tc_rest["id"] not in executed:
+                            tool_result_msgs.append({
+                                "role": "tool",
+                                "tool_call_id": tc_rest["id"],
+                                "content": json.dumps(
+                                    {"error": "本轮编排已中断，该工具未执行"},
+                                    ensure_ascii=False,
+                                ),
+                            })
                     break
 
             working_messages.append(assistant_msg)

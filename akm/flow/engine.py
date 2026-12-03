@@ -17,7 +17,7 @@ import json
 import logging
 import os
 import re
-from collections import deque
+from collections import OrderedDict, deque
 from typing import Any
 
 from akm.flow import db as flow_db
@@ -40,6 +40,10 @@ CODING_EXECUTORS = ("pi-agent",)
 # LLM 节点对上游瞬时 5xx 的自动重试（总尝试次数 = _LLM_RETRY_MAX + 1，指数退避）
 _LLM_RETRY_MAX = 2
 _LLM_RETRY_BASE_DELAY = 1.0
+
+# 内存中最多保留多少个 run：每个 run 含完整快照、节点 output 与每节点 200 条日志，
+# 常驻会让菜单栏 app 越跑越胖；超出后淘汰最旧的，get_run 自动回落到读库。
+_MAX_INMEMORY_RUNS = 20
 
 
 # ── 纯函数（移植自 shared/index.ts）───────────────────────────
@@ -221,10 +225,13 @@ class WorkflowEngine:
         self._subscribers: dict[str, set[asyncio.Queue]] = {}
         # run_id → asyncio.Task，活跃执行任务（cancel 用）
         self._tasks: dict[str, asyncio.Task] = {}
-        # run_id → dict，内存中的运行对象（避免频繁读库）
-        self._runs: dict[str, dict] = {}
-        # run_id → asyncio.Future[dict]，human 审批等待槽位（每 run 单槽）
-        self._human_waits: dict[str, asyncio.Future] = {}
+        # run_id → dict，内存中的运行对象（避免频繁读库）。
+        # 只保留最近 _MAX_INMEMORY_RUNS 个：每个 run 带完整快照、节点 output 与
+        # 每节点最多 200 条日志，常驻会让菜单栏 app 越跑越胖；淘汰后回落到读库。
+        self._runs: OrderedDict[str, dict] = OrderedDict()
+        # run_id → {node_id: Future[dict]}，human 审批等待槽位（每个闸门节点一槽，
+        # 同一 run 里并行到达的多个 human 节点各自独立等待）
+        self._human_waits: dict[str, dict[str, asyncio.Future]] = {}
         self._recover_stale_runs()
 
     def _recover_stale_runs(self) -> int:
@@ -249,6 +256,8 @@ class WorkflowEngine:
                     nr["error"] = "服务重启导致运行中断，已由启动清理收尾"
                 elif nr.get("status") == "pending":
                     nr["status"] = "skipped"
+            # 服务重启后残留的 worktree 目录没人认领，这里一并清掉
+            self._cleanup_worktrees_for_run(run)
             flow_db.update_run(run_id, run)
             logger.warning("[flow] 清除僵尸运行 %s（status=running 且无活跃任务，标记 failed）", run_id)
             recovered += 1
@@ -476,7 +485,11 @@ class WorkflowEngine:
     # ── human 审批 ────────────────────────────────────────────
 
     def _wait_for_human(self, run: dict, node_id: str, message: str = "") -> asyncio.Future:
-        """挂起当前 run 等待人工审批；每 run 单槽位（已有等待则 reject 新的）。"""
+        """挂起当前 run 等待人工审批。
+
+        每个 human 节点各占一个槽位：同一 run 里并行到达的两个 human 节点
+        都能挂起等待，而不是第二个直接拿异常 future 失败。
+        """
         run_id = run["id"]
         # 自动放行开关：config.json 的 agent_flow.human_auto_approve（默认 true，
         # 兼容迁移期顶层 flow_human_auto_approve）时 human 节点不挂起，
@@ -491,19 +504,22 @@ class WorkflowEngine:
             # 自动放行必须留痕：否则审批产物只有裸 "auto"，事后无法区分人工批准与自动通过
             self._push_log(run, node_id, f"自动批准（agent_flow.human_auto_approve 开启）：{message}", "warn")
             return fut
-        existing = self._human_waits.get(run_id)
-        if existing is not None and not existing.done():
-            fut = asyncio.get_event_loop().create_future()
-            fut.set_exception(RuntimeError("already waiting on another human node"))
-            return fut
         loop = asyncio.get_event_loop()
-        fut: asyncio.Future = loop.create_future()
-        self._human_waits[run_id] = fut
+        fut = loop.create_future()
+        self._human_waits.setdefault(run_id, {})[node_id] = fut
         nr = run["nodeRuns"].get(node_id)
         if nr is not None:
             nr["status"] = "waiting_human"
         run["status"] = "waiting_human"
-        run["pendingHumanNodeId"] = node_id
+        # 单值字段只用于列表/详情展示，多节点并行时取最早挂起的那个
+        if not run.get("pendingHumanNodeId"):
+            run["pendingHumanNodeId"] = node_id
+        # 挂起节点集合同步到 run 上，供列表与 durable 恢复识别还有哪些闸门在等；
+        # 顺带丢掉已完成的槽，否则反复审批会让集合一直变大
+        slots = self._human_waits[run_id]
+        for nid in [k for k, f in slots.items() if f.done()]:
+            slots.pop(nid, None)
+        run["pendingHumanNodeIds"] = sorted(slots.keys())
         self._push_log(run, node_id, message or "等待人工审批", "info")
         self._emit(run_id, {
             "type": "human_wait",
@@ -521,22 +537,36 @@ class WorkflowEngine:
             raise ValueError("运行不存在")
         if run.get("status") != "waiting_human":
             raise ValueError("运行不在等待人工审批状态")
-        pending_id = run.get("pendingHumanNodeId") or ""
-        if node_id and node_id != pending_id:
-            raise ValueError("nodeId 与等待审批的节点不一致")
-        if not pending_id:
-            raise ValueError("未记录等待审批的节点")
 
         action = (decision or {}).get("action") or ""
         if action not in ("approve", "reject"):
             raise ValueError("action 必须是 approve 或 reject")
         note = (decision.get("note") or "").strip()
 
-        # 进程内实时分支：唤醒等待中的 future，由 execute 继续处理
-        wait = self._human_waits.get(run_id)
-        if wait is not None and not wait.done():
-            wait.set_result({"action": action, "note": note, "nodeId": pending_id})
+        # 进程内实时分支：唤醒对应节点的 future，由 execute 继续处理。
+        # 多个人工闸门可能同时在等，未指定 nodeId 时不能瞎猜是哪一个。
+        slots = self._human_waits.get(run_id) or {}
+        live_ids = [nid for nid, f in slots.items() if not f.done()]
+        if live_ids:
+            if node_id:
+                if node_id not in live_ids:
+                    raise ValueError(f"节点 {node_id} 不在等待审批中")
+                target_id = node_id
+            elif len(live_ids) == 1:
+                target_id = live_ids[0]
+            else:
+                raise ValueError(f"有多个节点在等待审批（{', '.join(sorted(live_ids))}），必须指定 nodeId")
+            slots[target_id].set_result({"action": action, "note": note, "nodeId": target_id})
+            # 一个 run 单值字段会被下一个审批人用来定位闸门，唤醒后要指向剩下的那个
+            remaining = sorted(nid for nid in live_ids if nid != target_id)
+            run["pendingHumanNodeIds"] = remaining
+            run["pendingHumanNodeId"] = remaining[0] if remaining else None
+            flow_db.update_run(run_id, run)
             return run
+
+        pending_id = node_id or run.get("pendingHumanNodeId") or ""
+        if not pending_id:
+            raise ValueError("未记录等待审批的节点")
 
         # durable 分支（重启后）：直接应用决策并重建调度
         wf = run.get("workflowSnapshot")
@@ -558,6 +588,7 @@ class WorkflowEngine:
         # approve：重建进度，激活下游并重新执行
         run["status"] = "running"
         run["pendingHumanNodeId"] = None
+        run["pendingHumanNodeIds"] = []
         progress = self._reconstruct_progress(run, wf)
         progress["completed"].add(pending_id)
         nr = run["nodeRuns"].get(pending_id) or {}
@@ -676,9 +707,7 @@ class WorkflowEngine:
             node_diffs = workspace_diff.diff_workspace(cwd, before)
         finally:
             release_lock()
-            if coding["state"] and not worktree_mod.workflow_keep_worktree(variables):
-                # 结束时不立即清理（run 级收尾统一清理），此处仅记录
-                pass
+        # worktree 统一在 run 收尾时清理，节点级不删（同 run 多节点可能共享）
         return {
             "text": result.get("text", ""),
             "tokensIn": result.get("tokensIn", 0),
@@ -686,21 +715,29 @@ class WorkflowEngine:
             "fileDiffs": node_diffs,
         }
 
-    def _maybe_cleanup_worktrees(self, run: dict, workflow: dict) -> None:
-        """run 收尾时清理 worktree（保留 keepWorktree 或仍等待/运行中的情况）。"""
+    def _cleanup_worktrees_for_run(self, run: dict) -> None:
+        """清理指定 run 的 worktree（cancel 与启动恢复共用）。
+
+        keepWorktree 的 run 不清理：用户显式要求保留产物以便继续调试。
+        """
         state = run.get("worktrees")
         if not state:
             return
-        variables = workflow.get("variables") or {}
+        variables = (run.get("workflowSnapshot") or {}).get("variables") or {}
         if worktree_mod.workflow_keep_worktree(variables):
             return
+        run_id = run.get("id")
+        try:
+            worktree_mod.cleanup_run_worktrees(state, run_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("flow worktree 清理失败: %s", run_id)
+        run.pop("worktrees", None)
+
+    def _maybe_cleanup_worktrees(self, run: dict, workflow: dict) -> None:
+        """run 收尾时清理 worktree（保留 keepWorktree 或仍等待/运行中的情况）。"""
         if run.get("status") in ("waiting_human", "running"):
             return
-        try:
-            worktree_mod.cleanup_run_worktrees(state, run.get("id"))
-        except Exception:  # noqa: BLE001
-            logger.exception("flow worktree 清理失败: %s", run.get("id"))
-        run.pop("worktrees", None)
+        self._cleanup_worktrees_for_run(run)
 
     async def start(self, workflow: dict, prompt: str, project_id: str = "", requirement_id: str = "", variables: dict | None = None) -> dict:
         """启动一次运行：冻结工作流快照，创建 run 并后台执行。
@@ -726,14 +763,27 @@ class WorkflowEngine:
             "totals": {"tokensIn": 0, "tokensOut": 0, "costUsd": 0},
             "workflowSnapshot": snapshot,
             "pendingHumanNodeId": None,
+            "pendingHumanNodeIds": [],
             "fileDiffs": {},
             "createdAt": flow_db.now_iso(),
         }
         self._runs[run_id] = run
+        self._evict_old_runs()
         flow_db.insert_run(run)
         self._emit(run_id, {"type": "run_start", "runId": run_id, "workflowId": workflow["id"]})
         self._tasks[run_id] = asyncio.create_task(self.execute(run, snapshot))
         return run
+
+    def _evict_old_runs(self) -> None:
+        """按插入顺序淘汰最旧的 run，仍在执行的（有活跃任务）永不淘汰。"""
+        while len(self._runs) > _MAX_INMEMORY_RUNS:
+            for rid in list(self._runs.keys()):
+                task = self._tasks.get(rid)
+                if task is None or task.done():
+                    self._runs.pop(rid, None)
+                    break
+            else:
+                return
 
     def get_run(self, run_id: str) -> dict | None:
         """取内存运行对象；无则读库。"""
@@ -749,10 +799,10 @@ class WorkflowEngine:
             return run
         run["status"] = "cancelled"
         run["finishedAt"] = flow_db.now_iso()
-        # 拒绝 human 等待，唤醒挂起节点
-        wait = self._human_waits.get(run_id)
-        if wait is not None and not wait.done():
-            wait.set_exception(asyncio.CancelledError())
+        # 拒绝全部 human 等待，唤醒所有挂起节点（多闸门时逐个都要拒）
+        for wait in (self._human_waits.get(run_id) or {}).values():
+            if not wait.done():
+                wait.set_exception(asyncio.CancelledError())
         # 释放 run 持有的项目路径锁
         release_path_locks_for_run(run_id)
         for nr in run.get("nodeRuns", {}).values():
@@ -776,6 +826,8 @@ class WorkflowEngine:
             "artifacts": run.get("artifacts", {}),
             "totals": run.get("totals"),
         })
+        # 取消后子任务不再回写 worktree，这里顺手清掉，避免残留目录堆积
+        self._cleanup_worktrees_for_run(run)
         flow_db.update_run(run_id, run)
         return run
 
@@ -1226,18 +1278,22 @@ class WorkflowEngine:
                         "status": "skipped",
                     })
             # 交付节点没跑成就不算成功：条件分支可能把整条链走成死路，
-            # 若仍报 succeeded，用户会以为有交付物（v2 审查①失败即如此）
+            # 若仍报 succeeded，用户会以为有交付物（v2 审查①失败即如此）。
+            # 没有 output 节点的工作流没有这条判据可依，退化为「至少有一个节点
+            # 真的执行成功」——否则全程 skipped 也会报 succeeded（换个模板就漏）。
+            node_runs = run.get("nodeRuns") or {}
             output_nodes = [n for n in workflow.get("nodes") or [] if n.get("type") == "output"]
-            if output_nodes and all(
-                (run.get("nodeRuns", {}).get(n["id"]) or {}).get("status") != "succeeded"
-                for n in output_nodes
-            ) and run.get("status") not in ("failed", "cancelled"):
-                run["status"] = "failed"
-                logger.warning(
-                    "[Flow] 运行 %s 未产出任何交付节点（%s），标记 failed",
-                    run_id,
-                    ", ".join(n["id"] for n in output_nodes),
+            if output_nodes:
+                delivered = all(
+                    (node_runs.get(n["id"]) or {}).get("status") == "succeeded" for n in output_nodes
                 )
+                miss_reason = "未产出任何交付节点（%s）" % ", ".join(n["id"] for n in output_nodes)
+            else:
+                delivered = any((nr or {}).get("status") == "succeeded" for nr in node_runs.values())
+                miss_reason = "没有任何节点执行成功（工作流未定义 output 节点）"
+            if not delivered and run.get("status") not in ("failed", "cancelled"):
+                run["status"] = "failed"
+                logger.warning("[Flow] 运行 %s %s，标记 failed", run_id, miss_reason)
             if run.get("status") not in ("failed", "cancelled"):
                 run["status"] = "succeeded"
             # 收尾清理 worktree（保留/等待/运行中除外）
@@ -1263,6 +1319,8 @@ class WorkflowEngine:
         finally:
             self._tasks.pop(run_id, None)
             self._human_waits.pop(run_id, None)
+            # 任务结束后才有资格被淘汰，这里补一次（结束的 run 里最旧的先走）
+            self._evict_old_runs()
         return run
 
 

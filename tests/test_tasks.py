@@ -351,3 +351,80 @@ async def test_scheduler_advances_cron_task():
     # 下一时刻由 cron 计算，而非按 interval_sec 滚动
     assert task["next_run_at"] == cron_next_run("0 */2 * * *")
     assert task["last_run_at"]
+
+
+@pytest.mark.asyncio
+async def test_scheduler_runs_due_tasks_concurrently():
+    """同批到期的多个任务应并发执行：串行时 N 个任务的耗时是 N 倍。"""
+    import asyncio as aio
+    import time
+
+    class _SlowLoop:
+        """每个任务睡 0.2 秒的假 Agent Loop。"""
+
+        def __init__(self):
+            self.calls = 0
+            self.running = 0
+            self.max_running = 0
+
+        async def run(self, messages, **options):
+            self.calls += 1
+            self.running += 1
+            self.max_running = max(self.max_running, self.running)
+            try:
+                await aio.sleep(0.2)
+            finally:
+                self.running -= 1
+            return AgentResult(ok=True, final_message={"role": "assistant", "content": "ok"}, messages=messages)
+
+    for idx in range(3):
+        db.create_task(
+            name=f"并发任务{idx}",
+            task_type="agent_call",
+            payload={"messages": [{"role": "user", "content": "hi"}]},
+            enabled=True,
+        )
+
+    app.state.agent_loop = _SlowLoop()
+    scheduler = app.state.task_scheduler
+    started = time.monotonic()
+    await scheduler._check_due_tasks()
+    elapsed = time.monotonic() - started
+
+    assert app.state.agent_loop.calls == 3
+    # 真正并行过：串行实现 max_running 永远是 1、耗时 ≥0.6 秒
+    assert app.state.agent_loop.max_running > 1
+    assert elapsed < 0.5
+
+
+@pytest.mark.asyncio
+async def test_scheduler_task_timeout_advances_schedule():
+    """单任务超时必须被中断且仍然推进排期，否则一个卡死任务会拖住整轮扫描。"""
+    import asyncio as aio
+
+    class _HangLoop:
+        """永不返回的假 Agent Loop，模拟卡死的上游调用。"""
+
+        async def run(self, messages, **options):
+            await aio.sleep(30)
+            raise AssertionError("超时后不应走到这里")
+
+    task_id = db.create_task(
+        name="卡死任务",
+        task_type="agent_call",
+        payload={"messages": [{"role": "user", "content": "hi"}]},
+        interval_sec=3600,
+        enabled=True,
+    )["id"]
+
+    app.state.agent_loop = _HangLoop()
+    scheduler = app.state.task_scheduler
+    scheduler._task_timeout = 0.05
+    await aio.wait_for(scheduler._check_due_tasks(), timeout=5)
+
+    task = db.get_task(task_id)
+    # 超时按失败处理：没写 last_result，但排期已推进、任务仍启用
+    assert task["last_run_at"]
+    assert task["next_run_at"] > task["last_run_at"]
+    assert "last_result" not in (task["payload"] or {})
+

@@ -2,6 +2,7 @@
 
 import json
 import os
+import tempfile
 
 
 CONFIG_DIR = os.path.expanduser("~/.akm")
@@ -100,6 +101,7 @@ DEFAULTS = {
     "agent_email_from": "",             # 默认发件人地址；留空则使用 SMTP 账号作为发件人
     "agent_email_smtp_ssl": True,       # 是否使用 SSL 加密连接（True=SMTP_SSL/465；False=STARTTLS/587）
     "agent_max_tool_calls": 30,         # 单次 Agent 请求最多执行的工具调用数，限制循环与资源消耗
+    "agent_tool_exec_timeout_sec": 300,  # 单次工具执行超时（秒，0=不限制）；防止 MCP/网络工具挂死后「停止」也停不下来
     "agent_tool_retry_max_retries": 1,  # Agent 工具失败后的最大自愈修正轮次（0 关闭：失败结果照常回传，模型自主决定）
     "agent_tool_gateway_enabled": True,  # 工具按需加载：注册工具数超过阈值时，只下发常用工具 + akm_list_tools/akm_call_tool 两个网关工具（默认开启，设 false 回到全量下发）
     "agent_tool_gateway_threshold": 10,  # 工具按需加载的触发阈值：本次可下发的服务端工具数大于该值时才折叠（1~100）
@@ -151,6 +153,7 @@ AGENT_GROUP_KEYS: list[str] = [
     "agent_email_smtp_password",
     "agent_email_from",
     "agent_email_smtp_ssl",
+    "agent_tool_exec_timeout_sec",
     "agent_max_tool_calls",
     "agent_tool_retry_max_retries",
     "agent_tool_gateway_enabled",
@@ -209,6 +212,40 @@ def resolve_http_proxy_url(cfg: dict | None = None) -> str | None:
 def _ensure_dir() -> None:
     """确保配置目录存在"""
     os.makedirs(CONFIG_DIR, exist_ok=True)
+
+
+def write_text_atomic(path: str, text: str, mode: int | None = None) -> None:
+    """原子写文本：先写同目录临时文件，再 os.replace 覆盖。
+
+    config.json / pending 记录这类文件被多个入口（管理台、插件 hook、Agent
+    工具）并发写，直接 open(..., "w") 会在写一半时被另一个写者读到半截 JSON，
+    或者进程被杀后留下空文件。临时文件放同一目录，保证 os.replace 是同文件系统
+    的原子重命名。
+
+    mode 为 None 时沿用目标文件原有权限（原本 0600 的配置不能因为改走原子写
+    被放宽成 0644）；文件不存在才用 0644。
+    """
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    if mode is None:
+        try:
+            mode = os.stat(path).st_mode & 0o777
+        except OSError:
+            mode = 0o644
+    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".akm-write-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _normalize_models_dev_config(target: dict) -> None:
@@ -321,6 +358,7 @@ def load_config() -> dict:
     merged["agent_subagent_max_depth"] = max(0, _safe_int(merged.get("agent_subagent_max_depth"), 1))
     merged["agent_email_smtp_ssl"] = merged.get("agent_email_smtp_ssl") is not False
     merged["agent_email_smtp_port"] = max(1, _safe_int(merged.get("agent_email_smtp_port"), 465))
+    merged["agent_tool_exec_timeout_sec"] = max(0, _safe_int(merged.get("agent_tool_exec_timeout_sec"), 300))
     merged["agent_max_tool_calls"] = max(1, _safe_int(merged.get("agent_max_tool_calls"), 30))
     merged["agent_tool_retry_max_retries"] = max(0, _safe_int(merged.get("agent_tool_retry_max_retries"), 1))
     # 工具按需加载（网关）：默认开启，仅显式设 false 关闭；阈值夹紧到 [1, 100]，
@@ -407,6 +445,7 @@ def save_config(data: dict) -> None:
     current["agent_subagent_max_depth"] = max(0, _safe_int(current.get("agent_subagent_max_depth"), 1))
     current["agent_email_smtp_ssl"] = current.get("agent_email_smtp_ssl") is not False
     current["agent_email_smtp_port"] = max(1, _safe_int(current.get("agent_email_smtp_port"), 465))
+    current["agent_tool_exec_timeout_sec"] = max(0, _safe_int(current.get("agent_tool_exec_timeout_sec"), 300))
     current["agent_max_tool_calls"] = max(1, _safe_int(current.get("agent_max_tool_calls"), 30))
     current["agent_tool_retry_max_retries"] = max(0, _safe_int(current.get("agent_tool_retry_max_retries"), 1))
     current["agent_tool_gateway_enabled"] = current.get("agent_tool_gateway_enabled") is not False
@@ -422,8 +461,7 @@ def save_config(data: dict) -> None:
     current["stats_cache_ttl_sec"] = max(1, int(current.get("stats_cache_ttl_sec", 60) or 60))
     # Agent 配置归组：写入嵌套 agent_config 对象，磁盘顶层不再保留 agent_* 键
     current["agent_config"] = {_key: current.pop(_key) for _key in AGENT_GROUP_KEYS if _key in current}
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(current, f, indent=2, ensure_ascii=False)
+    write_text_atomic(CONFIG_PATH, json.dumps(current, indent=2, ensure_ascii=False))
 
 
 def get(key: str, default=None):

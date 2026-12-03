@@ -304,6 +304,11 @@ class _HttpSession:
         self._next_id = 0
         self.tools: list[dict] = []
         self.tools_at = 0.0
+        # 复用同一个 AsyncClient：每次调用新建客户端等于每次重建连接池，
+        # 高频 list/call 时握手与 TLS 开销都压在热路径上。
+        self._client = None
+        # 单次请求超时（None=用配置默认值）；request(timeout=...) 会写入这里
+        self._timeout: float | None = None
 
     async def start(self) -> None:
         await self.request(
@@ -328,10 +333,15 @@ class _HttpSession:
         headers = {"Accept": "application/json, text/event-stream"}
         if self._session_id:
             headers["Mcp-Session-Id"] = self._session_id
-        timeout = float(load_config().get("agent_mcp_timeout_sec") or DEFAULT_TIMEOUT_SEC)
+        timeout = self._timeout or float(
+            load_config().get("agent_mcp_timeout_sec") or DEFAULT_TIMEOUT_SEC
+        )
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                resp = await client.post(self.url, json=payload, headers=headers)
+            if self._client is None:
+                self._client = httpx.AsyncClient(timeout=timeout)
+            # 单次调用也要传 timeout：客户端级 timeout 只在构造时定死，
+            # request(..., timeout=x) 之前被完全忽略
+            resp = await self._client.post(self.url, json=payload, headers=headers, timeout=timeout)
         except httpx.HTTPError as exc:
             raise MCPError(f"MCP 服务器 {self.name} 请求失败: {exc}") from exc
         if resp.status_code >= 400:
@@ -367,7 +377,18 @@ class _HttpSession:
     async def request(self, method: str, params: dict | None = None, timeout: float | None = None) -> dict:
         self._next_id += 1
         payload = {"jsonrpc": "2.0", "id": self._next_id, "method": method, "params": params or {}}
+        # 之前声明了 timeout 却从不使用，调用方无法给单次请求设上限
+        self._timeout = timeout
         return await self._post(payload)
+
+    async def close(self) -> None:
+        """释放复用的 HTTP 客户端，避免连接与句柄滞留。"""
+        client, self._client = self._client, None
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
 
     async def list_tools(self, *, refresh: bool = False) -> list[dict]:
         import time
@@ -383,14 +404,32 @@ class _HttpSession:
     async def call_tool(self, name: str, arguments: dict) -> dict:
         return await self.request("tools/call", {"name": name, "arguments": arguments})
 
-    async def close(self) -> None:
-        return None
-
 
 #: server 名 → 会话。复用连接避免每次调用都拉起子进程（uvx 拉包要好几秒）。
 _SESSIONS: dict[str, _StdioSession | _HttpSession] = {}
 _SESSION_LOCKS: dict[str, asyncio.Lock] = {}
+#: 会话键 → 创建它的 event loop，用于回收已关闭 loop 遗留的会话
+_SESSION_OWNERS: dict[str, asyncio.AbstractEventLoop] = {}
 
+
+def _reap_closed_loops() -> None:
+    """回收属于已关闭 event loop 的会话。
+
+    会话键带 loop_id，旧 loop 关掉后这些条目再也不会被 get_session 命中，
+    但 stdio 子进程还活着（成为孤儿），_HttpSession 的 AsyncClient 也一直占着
+    连接池。已关闭的 loop 跑不了协程，只能同步收尾：kill 子进程后丢弃条目。
+    """
+    dead = [key for key, loop in _SESSION_OWNERS.items() if loop.is_closed()]
+    for key in dead:
+        _SESSION_OWNERS.pop(key, None)
+        _SESSION_LOCKS.pop(key, None)
+        session = _SESSIONS.pop(key, None)
+        proc = getattr(session, "proc", None)
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except (ProcessLookupError, OSError):
+                pass
 
 def _new_session(name: str, cfg: dict) -> _StdioSession | _HttpSession:
     if str(cfg.get("url") or "").strip():
@@ -407,8 +446,9 @@ async def get_session(name: str) -> _StdioSession | _HttpSession:
     否则两个 loop 会同时认为自己是「第一个」。
     """
     key, cfg = resolve_server(name)
-    loop_id = id(asyncio.get_running_loop())
-    loop_key = f"{loop_id}:{key}"
+    _reap_closed_loops()
+    loop = asyncio.get_running_loop()
+    loop_key = f"{id(loop)}:{key}"
     lock = _SESSION_LOCKS.setdefault(loop_key, asyncio.Lock())
     async with lock:
         session = _SESSIONS.get(loop_key)
@@ -420,6 +460,7 @@ async def get_session(name: str) -> _StdioSession | _HttpSession:
         fresh = _new_session(key, cfg)
         await fresh.start()
         _SESSIONS[loop_key] = fresh
+        _SESSION_OWNERS[loop_key] = loop
         return fresh
 
 
@@ -432,6 +473,7 @@ async def close_all() -> None:
             logger.debug("[MCP] 关闭 %s 失败: %s", name, exc)
         _SESSIONS.pop(name, None)
     _SESSION_LOCKS.clear()
+    _SESSION_OWNERS.clear()
 
 
 def _close_all_sync() -> None:
@@ -444,6 +486,8 @@ def _close_all_sync() -> None:
             except (ProcessLookupError, OSError):
                 pass
         _SESSIONS.pop(name, None)
+    _SESSION_LOCKS.clear()
+    _SESSION_OWNERS.clear()
 
 
 atexit.register(_close_all_sync)

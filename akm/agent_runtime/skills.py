@@ -446,11 +446,11 @@ def load_skill(name: str, section: str = "") -> dict[str, Any]:
         "description": entry["description"],
         "body": body,
         "files": attachments["files"],
-        # skill 目录对 shell 只读（seatbelt 拒绝写 ~/.agents）：脚本只能读数据、
-        # 把结果输出到 stdout 或工作区，写回自身目录会失败。
+        # 沙箱已移除，skill 目录不再有写入拦截，这里只靠提示词约束模型：
+        # 让脚本把结果输出到 stdout 或工作区，避免把 skill 自身改坏。
         "scripts_note": (
-            "skill 目录是只读的：脚本可以用 akm_run_shell 执行（传绝对路径，"
-            "路径基于本 skill 目录），但不要尝试往 skill 目录写文件。"
+            "skill 目录约定只读：脚本可以用 akm_run_shell 执行（传绝对路径，"
+            "路径基于本 skill 目录），但不要把生成的文件写回 skill 目录。"
         ),
     }
     if attachments["dir_summary"]:

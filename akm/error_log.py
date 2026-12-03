@@ -2,16 +2,12 @@
 
 import json
 import os
-import threading
 from datetime import datetime
 
 
 ERROR_LOG_DIR = os.path.expanduser("~/.akm")
 os.makedirs(ERROR_LOG_DIR, exist_ok=True)
 ERROR_LOG_PATH = os.path.join(ERROR_LOG_DIR, "error.log")
-
-# 写入锁，避免多线程并发写入时日志行交错
-_write_lock = threading.Lock()
 
 
 def write_error_log(
@@ -38,10 +34,15 @@ def write_error_log(
         "request_path": request_path,
         "extra": extra or {},
     }
+    line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
     try:
-        with _write_lock:
-            with open(ERROR_LOG_PATH, "a", encoding="utf-8") as f:
-                f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        # O_APPEND 下单次 write 是原子的，多线程并发追加不会串行打断对方；
+        # 这里刻意不加锁，否则一次慢磁盘会把所有请求线程一起堵住。
+        fd = os.open(ERROR_LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
     except Exception:
-        # 如果连日志都写不了，不要因为日志写入失败而引发二次异常
+        # 连日志都写不了时不能再抛异常，否则会把主链路一起带走
         pass

@@ -58,10 +58,18 @@ class Plugin(PluginBase):
         """初始化进程内费用桶，并登记全局实例供路由复用。"""
         global _plugin_instance
         _plugin_instance = self
+        # 热重载会重建模块与实例，只有挂在 app.state 上的对象能跨重载存活；
+        # 无 app 时（单测直接实例化）退化为实例内计数。
+        shared = getattr(getattr(self.app, "state", None), "__dict__", None)
+        if shared is None:
+            shared = self.__dict__
+        store = shared.setdefault("budget_gate.counters", {})
         # (scope_key, period_id) -> {"spent": float, "requests": int, "tokens": int}
-        self._buckets: dict[tuple[str, str], dict[str, float | int]] = {}
+        self._buckets: dict[tuple[str, str], dict[str, float | int]] = store.setdefault(
+            "buckets", {}
+        )
         # 软告警去重：同一 (scope, period) 每个周期最多告警一次
-        self._soft_warned: set[tuple[str, str]] = set()
+        self._soft_warned: set[tuple[str, str]] = store.setdefault("soft_warned", set())
 
     async def on_unload(self):
         """卸载时摘掉路由实例引用。"""
@@ -127,7 +135,9 @@ class Plugin(PluginBase):
             # 其它 scope 全留；当前 scope 只留本 period
             if key[0] != scope_key or key[1] == period_id:
                 rebuilt[key] = value
-        self._buckets = rebuilt
+        # 原地更新：_buckets 可能被 app.state 共享，重新赋值会切断共享引用
+        self._buckets.clear()
+        self._buckets.update(rebuilt)
         return self._buckets.setdefault(
             (scope_key, period_id),
             {"spent": 0.0, "requests": 0, "tokens": 0},

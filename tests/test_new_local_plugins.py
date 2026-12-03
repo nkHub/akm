@@ -4,6 +4,7 @@ import json
 import logging
 
 import pytest
+from fastapi import FastAPI
 
 from akm.plugins.context import RequestContext
 from plugins.cache_proxy.index import Plugin as CacheProxy
@@ -33,6 +34,24 @@ def _ctx(request: dict | None = None, **kwargs) -> RequestContext:
     """构造单次请求级上下文（直接持有 request 引用，不 clone）。"""
     return RequestContext(request if isinstance(request, dict) else {}, **kwargs)
 
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_guard_keeps_counters_across_hot_reload():
+    """热重载重建实例后，已累计的窗口计数与并发槽必须还在。"""
+    app = FastAPI()
+    first = RateLimitGuard()
+    first.app = app
+    await first.on_load()
+    first._windows[("global", "minute", 1)] = 7
+    first._inflight["global"] = 2
+
+    second = RateLimitGuard()
+    second.app = app
+    await second.on_load()
+
+    assert second._windows[("global", "minute", 1)] == 7
+    assert second._inflight["global"] == 2
 
 @pytest.mark.asyncio
 async def test_rate_limit_guard_blocks_after_rpm():

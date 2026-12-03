@@ -14,6 +14,7 @@
 
 import json
 import sys
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -97,6 +98,7 @@ async def fake_config(tmp_path, monkeypatch):
     )
     mcp_client._SESSIONS.clear()
     mcp_client._SESSION_LOCKS.clear()
+    mcp_client._SESSION_OWNERS.clear()
     yield {"file": cfg_file, "script": script, "write": write_servers, "state": state}
     # 每个用例结束都要 await 进程真正退出：只 kill 不 wait 会把
     # BaseSubprocessTransport 留到 loop 关闭后才 GC，pytest 报
@@ -108,6 +110,7 @@ async def fake_config(tmp_path, monkeypatch):
             pass
     mcp_client._SESSIONS.clear()
     mcp_client._SESSION_LOCKS.clear()
+    mcp_client._SESSION_OWNERS.clear()
 
 
 def test_missing_config_file_returns_empty(tmp_path, monkeypatch):
@@ -287,3 +290,31 @@ def test_content_to_text_empty_result():
     text, is_error = mcp_client._content_to_text({})
     assert text == ""
     assert is_error is False
+
+
+def test_reap_closed_loops_drops_orphan_sessions():
+    """旧 loop 关闭后其会话必须被回收，否则 stdio 子进程变孤儿常驻。"""
+    import asyncio as aio
+
+    class _FakeProc:
+        returncode = None
+        killed = False
+
+        def kill(self):
+            self.killed = True
+
+    old_loop = aio.new_event_loop()
+    old_loop.close()
+    proc = _FakeProc()
+    session = SimpleNamespace(proc=proc)
+    key = f"{id(old_loop)}:fake"
+    mcp_client._SESSIONS[key] = session
+    mcp_client._SESSION_LOCKS[key] = aio.Lock()
+    mcp_client._SESSION_OWNERS[key] = old_loop
+
+    mcp_client._reap_closed_loops()
+
+    assert key not in mcp_client._SESSIONS
+    assert key not in mcp_client._SESSION_LOCKS
+    assert key not in mcp_client._SESSION_OWNERS
+    assert proc.killed is True

@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from fastapi import FastAPI
 from akm.plugins.context import RequestContext
 from plugins.budget_gate.index import Plugin as BudgetGate
 from plugins.mcp_tool_gateway.index import Plugin as McpToolGateway
@@ -219,16 +220,87 @@ async def test_mcp_tool_gateway_rejects_bad_host_and_calls_http():
     mock_resp = MagicMock()
     mock_resp.status_code = 200
     mock_resp.headers = {"content-type": "application/json"}
-    mock_resp.text = '{"echo":1}'
-    mock_resp.json = MagicMock(return_value={"echo": 1})
+
+    async def _chunks():
+        yield b'{"echo":1}'
+
+    mock_resp.aiter_bytes = lambda: _chunks()
+    stream_cm = MagicMock()
+    stream_cm.__aenter__ = AsyncMock(return_value=mock_resp)
+    stream_cm.__aexit__ = AsyncMock(return_value=None)
 
     mock_client = AsyncMock()
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock(return_value=None)
-    mock_client.request = AsyncMock(return_value=mock_resp)
+    mock_client.stream = MagicMock(return_value=stream_cm)
 
     with patch("plugins.mcp_tool_gateway.index.httpx.AsyncClient", return_value=mock_client):
         result = await plugin.call_tool({"name": "ok_tool", "arguments": {"a": 1}})
     assert result["ok"] is True
     assert result["result"] == {"echo": 1}
-    mock_client.request.assert_awaited()
+    assert result["truncated"] is False
+    mock_client.stream.assert_called()
+
+
+@pytest.mark.asyncio
+async def test_budget_gate_keeps_buckets_across_hot_reload():
+    """热重载重建实例后，已累计的估算费用不能归零。"""
+    app = FastAPI()
+    first = BudgetGate()
+    first.config = {"enabled": True, "scope": "global"}
+    first.app = app
+    await first.on_load()
+    first._buckets[("global", "day:2026-01-01")] = {"spent": 1.5, "requests": 3, "tokens": 10}
+
+    second = BudgetGate()
+    second.config = first.config
+    second.app = app
+    await second.on_load()
+
+    assert second._buckets[("global", "day:2026-01-01")]["spent"] == 1.5
+
+
+@pytest.mark.asyncio
+async def test_mcp_tool_gateway_truncates_oversized_result(monkeypatch):
+    """工具端点回包超过上限时必须截断，不能整包灌回宿主。"""
+    import plugins.mcp_tool_gateway.index as gateway
+
+    monkeypatch.setattr(gateway, "_MAX_RESULT_BYTES", 8)
+
+    plugin = McpToolGateway()
+    plugin.logger = logging.getLogger("test.mcp_tool_gateway")
+    plugin.config = {
+        "enabled": True,
+        "tools_json": json.dumps(
+            [{"name": "big", "url": "http://127.0.0.1:9/big", "method": "POST"}]
+        ),
+        "allowed_url_hosts": "127.0.0.1",
+        "allow_call_api": True,
+        "max_argument_bytes": 1024,
+        "default_timeout_seconds": 5,
+    }
+    await plugin.on_load()
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.headers = {"content-type": "text/plain"}
+
+    async def _chunks():
+        yield b"0123456789"
+        yield b"abcdefghij"
+
+    mock_resp.aiter_bytes = lambda: _chunks()
+    stream_cm = MagicMock()
+    stream_cm.__aenter__ = AsyncMock(return_value=mock_resp)
+    stream_cm.__aexit__ = AsyncMock(return_value=None)
+
+    mock_client = AsyncMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client.stream = MagicMock(return_value=stream_cm)
+
+    with patch("plugins.mcp_tool_gateway.index.httpx.AsyncClient", return_value=mock_client):
+        result = await plugin.call_tool({"name": "big", "arguments": {}})
+
+    assert result["truncated"] is True
+    assert result["result"] == "01234567"

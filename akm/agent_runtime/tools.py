@@ -116,6 +116,8 @@ _FILE_OBSERVATIONS: dict[str, dict] = {}
 _FILE_OBSERVATIONS_LOCK = threading.Lock()
 # 单个 path 的写操作串行锁：asyncio.Lock 绑定事件循环，键里带 loop id 避免跨请求复用报错
 _PATH_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
+# 路径锁上限：超过就整体清空（锁只在同路径并发写期间有意义，无人持有时清理安全）
+_PATH_LOCKS_MAX = 512
 # 观察记录最多保留多少条，避免长跑进程无限增长
 _FILE_OBSERVATIONS_MAX = 512
 
@@ -376,6 +378,10 @@ def _path_lock(target: Path) -> asyncio.Lock:
     key = (loop_id, str(target))
     lock = _PATH_LOCKS.get(key)
     if lock is None:
+        # 超过上限就整体清掉：这些锁只在「同一路径的并发写」期间有意义，
+        # 已无人持有的锁清掉是安全的，不清理则长跑进程里键会无界增长。
+        if len(_PATH_LOCKS) >= _PATH_LOCKS_MAX:
+            _PATH_LOCKS.clear()
         lock = asyncio.Lock()
         _PATH_LOCKS[key] = lock
     return lock
@@ -2009,6 +2015,52 @@ async def _copy_file_tool(
         _forget_observation(target)
     return json.dumps({"ok": True, "path": str(source), "dest": str(target)}, ensure_ascii=False)
 
+async def _collect_bounded_output(
+    proc: asyncio.subprocess.Process, max_bytes: int, timeout: int
+) -> tuple[bytes, bool]:
+    """边读边计数地收输出，达到上限后丢弃后续内容。
+
+    旧写法先 ``communicate()`` 把全部输出收进内存、之后才截断：``find /`` 或
+    大编译日志会直接把进程读爆。这里流式读取，超限只标记 truncated 并继续排空
+    管道（不排空会让子进程阻塞在 write 上，表现为永久挂住）。
+    """
+    buf = bytearray()
+    truncated = False
+
+    async def _reader() -> None:
+        nonlocal truncated
+        assert proc.stdout is not None
+        while True:
+            chunk = await proc.stdout.read(65536)
+            if not chunk:
+                break
+            if len(buf) < max_bytes:
+                buf.extend(chunk[: max_bytes - len(buf)])
+            elif not truncated:
+                truncated = True
+
+    try:
+        await asyncio.wait_for(_reader(), timeout=timeout)
+        await asyncio.wait_for(proc.wait(), timeout=max(1, timeout))
+    except asyncio.TimeoutError:
+        _kill_process_tree(proc)
+        await proc.wait()
+        raise
+    return bytes(buf), truncated
+
+
+def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
+    """先礼后兵地杀掉整个进程组，避免 shell 里的后台进程变孤儿继续占资源。"""
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
 
 async def _run_workspace_argv(argv: list[str], root: Path, timeout: int, label: str) -> str:
     """在工作区执行已经由服务端构造的 argv，并统一限制时间与输出大小。"""
@@ -2019,18 +2071,16 @@ async def _run_workspace_argv(argv: list[str], root: Path, timeout: int, label: 
             cwd=str(root),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            # 独立进程组：超时时能连同管道/后台子进程一起收掉
+            start_new_session=True,
         )
         try:
-            output, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            output, truncated = await _collect_bounded_output(
+                proc, _WORKSPACE_READ_MAX_BYTES, timeout
+            )
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
             return json.dumps({"error": f"{label}执行超时（{timeout} 秒），已终止"}, ensure_ascii=False)
         text = output.decode("utf-8", errors="replace")
-        encoded = text.encode("utf-8")
-        truncated = len(encoded) > _WORKSPACE_READ_MAX_BYTES
-        if truncated:
-            text = encoded[:_WORKSPACE_READ_MAX_BYTES].decode("utf-8", errors="ignore")
         return json.dumps({"exit_code": proc.returncode, "truncated": truncated, "output": text}, ensure_ascii=False)
     except Exception as exc:
         return json.dumps({"error": f"执行{label}失败: {exc}"}, ensure_ascii=False)
@@ -2057,18 +2107,16 @@ async def _run_workspace_shell(command: str, root: Path, timeout: int, label: st
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             env=env,
+            # 独立进程组：shell 里的后台/管道子进程要能一起收掉
+            start_new_session=True,
         )
         try:
-            output, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            output, truncated = await _collect_bounded_output(
+                proc, _WORKSPACE_READ_MAX_BYTES, timeout
+            )
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
             return json.dumps({"error": f"{label}执行超时（{timeout} 秒），已终止"}, ensure_ascii=False)
         text = output.decode("utf-8", errors="replace")
-        encoded = text.encode("utf-8")
-        truncated = len(encoded) > _WORKSPACE_READ_MAX_BYTES
-        if truncated:
-            text = encoded[:_WORKSPACE_READ_MAX_BYTES].decode("utf-8", errors="ignore")
         return json.dumps({"exit_code": proc.returncode, "truncated": truncated, "output": text}, ensure_ascii=False)
     except Exception as exc:
         return json.dumps({"error": f"执行{label}失败: {exc}"}, ensure_ascii=False)
@@ -3684,8 +3732,8 @@ def build_builtin_tools(app: FastAPI) -> list[ToolDef]:
 
     # ---- 原生系统工具（剪贴板 / 系统信息 / 打开 / 前台应用）----
     # 这些工具通过 pyobjc（AppKit/Foundation）直调 macOS 原生能力，仅在本机生效；
-    # seatbelt 沙箱只作用于 akm_run_shell 的 shell 子进程，原生工具不受其约束，
-    # 因此统一由 agent_native_tools_enabled 开关控制。底层实现见模块级
+    # 与走子进程的 akm_run_shell 完全独立，因此单独由 agent_native_tools_enabled
+    # 开关控制。底层实现见模块级
     # _clipboard_read_text / _clipboard_write_text / _collect_system_info /
     # _open_target / _frontmost_app_info。
 
