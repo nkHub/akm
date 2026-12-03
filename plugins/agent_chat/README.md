@@ -103,6 +103,7 @@ AKM `/v1/agent` 的 Web 聊天界面（AetherAI 对话窗口）。构建产物�
   工具步始终默认折叠（参数/结果 JSON 信息密度低）。用户手动点过某一步后固定为手动选择，不再被自动策略覆盖。
 - 点击某一步仍可查看原始 `params` / `result`；展开状态与耗时随会话存在浏览器 IndexedDB。
 - 耗时优先取服务端事件的 `ts` 字段（真实生成时刻），旧服务端没有该字段时回落本地计时。
+- 组头在整轮耗时后可能再跟两个延迟：**首字**（发出 → 第一个正文/思考 delta，起点取服务端首个事件 `ts`）与**首步**（发出 → 第一个工具调用，起点取浏览器本地时钟——工具先动的轮次里服务端「首个事件」就是那条 `tool_call` 本身，用它当起点恒为 0）。**首步只在比首字更早时显示**，否则它不提供新信息、还会让人误以为两个数要相加；取舍在 `src/lib/step-labels.ts` 的 `summarizeLatency`（`npm run check:latency` 断言）。
 
 文案映射与分组逻辑分别是 `src/lib/step-labels.ts`、`src/lib/process-groups.ts`，
 改动后运行 `npm run check:timeline`（纯逻辑断言，不依赖界面）。
