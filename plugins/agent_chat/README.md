@@ -108,6 +108,25 @@ AKM `/v1/agent` 的 Web 聊天界面（AetherAI 对话窗口）。构建产物�
 文案映射与分组逻辑分别是 `src/lib/step-labels.ts`、`src/lib/process-groups.ts`，
 改动后运行 `npm run check:timeline`（纯逻辑断言，不依赖界面）。
 
+### 子进程卡片
+
+`agent_subagent_enabled` 开启时主 Agent 可调 `akm_subagent_spawn` / `wait` / `kill` / `status`
+委托子进程，`akm_subagent_list` 返回全部子任务概要。前端把每个**调用段**渲染成一张独立卡片
+（点击在右侧滑出面板看该 task_id 的聚合信息），三条容易退化的约定：
+
+- **标题按这一张卡片自己的工具名取**：开启 / 等待 / 终止 / 查询子进程。同一 `task_id` 下
+  spawn / wait / kill 是三个段、三张卡，若标题取聚合记录的末次调用，spawn 卡片会写成
+  「等待子进程」——这是修过的真实 bug，不是假设。
+- **状态是「本次调用 + 任务最新状态」归并**：本次调用报错就显示「调用失败」，因为任务本身
+  可能还在跑、只是这一次没拿到结果；否则按该 task_id 最近一次结果取 已完成 / 失败 / 已终止 / 运行中。
+- **头部必须能收缩**：`task_id` 只加 `truncate` 不够——flex 项默认 `min-width: auto` 拒绝收缩，
+  长 ID 会把状态徽章挤出卡片、标题压成竖排单字。容器与 ID 都要 `min-w-0`、徽章容器要
+  `shrink-0`。子任务列表卡片、列表面板行、子进程面板头部是同一缺陷类，一并约束。
+
+判定与 class 常量在 `src/lib/subagent-view.ts`，`npm run check:subagent` 断言标题映射、
+状态优先级、三套布局约束与四条反例，并读组件源码确认它真的用了这些常量（防止纯函数测过、
+组件里另写一份 class 串照样退化）。改动 `subagent-view.ts` 或 `subagent.tsx` 的卡片头部后请运行它。
+
 ## 结构化布局（AG-UI）
 
 服务端配置了 `agent_layout_model` 后，助手回答会额外带一份受约束的布局 JSON（`akm.layout` 事件），
